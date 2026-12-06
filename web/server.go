@@ -15,7 +15,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/httprate"
 )
 
@@ -60,9 +59,13 @@ type Options struct {
 	// RateLimitPerMin is the per-IP request budget for the chat and upload
 	// routes together; 0 disables the limit.
 	RateLimitPerMin int
+	// Logger receives the access lines and handler errors, each tagged
+	// with its request ID; nil discards them.
+	Logger *slog.Logger
 }
 
 type Server struct {
+	logger       *slog.Logger
 	client       *llm.Client
 	embedder     llm.Embedder
 	retriever    *rag.Retriever
@@ -89,8 +92,13 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 	if title == "" {
 		title = "Go Docs Assistant"
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 
 	return &Server{
+		logger:       slog.New(requestIDHandler{logger.Handler()}),
 		client:       client,
 		embedder:     embedder,
 		retriever:    retriever,
@@ -110,7 +118,7 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 
 func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(middleware.Recoverer)
+	r.Use(s.observe)
 	r.Get("/healthz", s.handleHealth)
 	r.Get("/readyz", s.handleReady)
 	r.Get("/chat", s.handleChatPage)
@@ -119,13 +127,13 @@ func (s *Server) Routes() http.Handler {
 		if s.ratePerMin > 0 {
 			r.Use(limitByClientIP(s.ratePerMin))
 		}
-		r.With(InjectionDefense).Post("/api/chat/stream", s.handleChatStream)
+		r.With(s.injectionDefense).Post("/api/chat/stream", s.handleChatStream)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireUploadAuth)
-			r.With(InjectionDefense).Post("/api/upload", s.handleUpload)
+			r.With(s.injectionDefense).Post("/api/upload", s.handleUpload)
 			if s.imagesDir != "" {
-				r.With(InjectionDefense).Post("/api/upload/image", s.handleUploadImage)
+				r.With(s.injectionDefense).Post("/api/upload/image", s.handleUploadImage)
 			}
 			if s.client.HasVision() {
 				r.Post("/api/caption", s.handleCaption)
@@ -198,8 +206,8 @@ func isLoopbackAddr(addr string) bool {
 
 // serverError logs err and sends only msg, so internal details (paths,
 // database and upstream errors) stay in the server log.
-func serverError(w http.ResponseWriter, r *http.Request, err error, msg string) {
-	log.Printf("[web] %s %s: %s: %v", r.Method, r.URL.Path, msg, err)
+func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error, msg string) {
+	s.logger.ErrorContext(r.Context(), "request failed", "reason", msg, "err", err)
 	http.Error(w, msg, http.StatusInternalServerError)
 }
 
@@ -231,7 +239,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
 	defer cancel()
 	if err := s.store.Ping(ctx); err != nil {
-		log.Printf("[web] readiness: vector store ping: %v", err)
+		s.logger.ErrorContext(r.Context(), "vector store ping failed", "err", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = io.WriteString(w, `{"status":"not_ready","reason":"vector store unreachable"}`)
 		return
@@ -247,7 +255,7 @@ type captionResponse struct {
 func (s *Server) handleCaption(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
-		rejectBody(w, r, err, "malformed multipart form")
+		s.rejectBody(w, r, err, "malformed multipart form")
 		return
 	}
 
@@ -265,14 +273,14 @@ func (s *Server) handleCaption(w http.ResponseWriter, r *http.Request) {
 
 	content, err := io.ReadAll(file)
 	if err != nil {
-		rejectBody(w, r, err, "could not read upload")
+		s.rejectBody(w, r, err, "could not read upload")
 		return
 	}
 
 	mime := header.Header.Get("Content-Type")
 	desc, err := s.client.DescribeImage(r.Context(), mime, content)
 	if err != nil {
-		log.Printf("[web] caption failed for %q: %v", header.Filename, err)
+		s.logger.ErrorContext(r.Context(), "caption failed", "file", header.Filename, "err", err)
 		http.Error(w, "caption failed", http.StatusBadGateway)
 		return
 	}
@@ -302,7 +310,7 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
-		rejectBody(w, r, err, "malformed multipart form")
+		s.rejectBody(w, r, err, "malformed multipart form")
 		return
 	}
 
@@ -327,27 +335,27 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 
 	content, err := io.ReadAll(file)
 	if err != nil {
-		rejectBody(w, r, err, "could not read upload")
+		s.rejectBody(w, r, err, "could not read upload")
 		return
 	}
 
 	saved := fmt.Sprintf("%d-%s", time.Now().UnixNano(), safeFileName(original))
 
 	if err := os.MkdirAll(s.imagesDir, 0o755); err != nil {
-		serverError(w, r, err, "could not store image")
+		s.serverError(w, r, err, "could not store image")
 		return
 	}
 
 	dest := filepath.Join(s.imagesDir, saved)
 	if err := os.WriteFile(dest, content, 0o644); err != nil {
-		serverError(w, r, err, "could not store image")
+		s.serverError(w, r, err, "could not store image")
 		return
 	}
 
 	chunks, err := ingest.ProcessImage(r.Context(), saved, description, ingest.Options{}, s.embedder, s.store)
 	if err != nil {
 		_ = os.Remove(dest)
-		serverError(w, r, fmt.Errorf("%s: %w", saved, err), "ingest failed")
+		s.serverError(w, r, fmt.Errorf("%s: %w", saved, err), "ingest failed")
 		return
 	}
 
@@ -395,7 +403,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 
 	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
-		rejectBody(w, r, err, "malformed multipart form")
+		s.rejectBody(w, r, err, "malformed multipart form")
 		return
 	}
 
@@ -414,7 +422,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	content, err := io.ReadAll(file)
 	if err != nil {
-		rejectBody(w, r, err, "could not read upload")
+		s.rejectBody(w, r, err, "could not read upload")
 		return
 	}
 
@@ -424,16 +432,18 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	source := fmt.Sprintf("upload/%d-%s", time.Now().UnixNano(), safeFileName(name))
 	chunks, err := ingest.ProcessContent(r.Context(), source, content, ingest.Options{}, s.embedder, s.store)
 	if err != nil {
-		serverError(w, r, fmt.Errorf("%s: %w", source, err), "ingest failed")
+		s.serverError(w, r, fmt.Errorf("%s: %w", source, err), "ingest failed")
 		return
 	}
 
 	if s.processedDir != "" {
 		dest := filepath.Join(s.processedDir, filepath.FromSlash(source))
+		// The upload is indexed already; a failed copy only loses the
+		// archive, so the request still succeeds.
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			log.Printf("[web] mkdir %s: %v", filepath.Dir(dest), err)
+			s.logger.WarnContext(r.Context(), "archive upload failed", "err", err)
 		} else if err := os.WriteFile(dest, content, 0o644); err != nil {
-			log.Printf("[web] archive %s: %v", dest, err)
+			s.logger.WarnContext(r.Context(), "archive upload failed", "err", err)
 		}
 	}
 
@@ -453,7 +463,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The handler repeats InjectionDefense's checks so a request that
+	// The handler repeats injectionDefense's checks so a request that
 	// skips the middleware can't skip them: JSON only, at most 1 MB,
 	// parsed the same way (json.Unmarshal rejects trailing data).
 	if mediaType(r) != "application/json" {
@@ -462,12 +472,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
 	if err != nil {
-		rejectBody(w, r, err, "could not read request body")
+		s.rejectBody(w, r, err, "could not read request body")
 		return
 	}
 	var req chatRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		rejectBody(w, r, err, "invalid JSON body")
+		s.rejectBody(w, r, err, "invalid JSON body")
 		return
 	}
 
@@ -492,7 +502,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	if s.retriever != nil {
 		ctxText, err := s.retriever.Retrieve(ctx, history)
 		if err != nil {
-			log.Printf("[web] retrieval error: %v", err)
+			s.logger.ErrorContext(ctx, "retrieval failed, answering without documents", "err", err)
 		} else {
 			turn = rag.WithContext(history, ctxText)
 		}
@@ -517,7 +527,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		send("delta", string(enc))
 	})
 	if err != nil {
-		log.Printf("[web] chat stream: %v", err)
+		s.logger.ErrorContext(ctx, "chat stream failed", "err", err)
 		msg := "the model request failed"
 		if errors.Is(err, context.DeadlineExceeded) {
 			msg = "the request timed out"
@@ -565,7 +575,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 		"ImageUploadEnabled": images,
 		"CaptionEnabled":     images && s.client.HasVision(),
 	}); err != nil {
-		log.Printf("[web] template error:  %v", err)
+		s.logger.ErrorContext(r.Context(), "render chat page", "err", err)
 	}
 }
 
@@ -573,7 +583,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 // comes from Options, not a parameter, because the upload guard decides
 // from it whether uploads without a key are safe.
 func (s *Server) Run(ctx context.Context) error {
-	srv := newHTTPServer(s.addr, s.Routes())
+	srv := newHTTPServer(s.addr, s.Routes(), s.logger)
 
 	// Buffered so the goroutine can always deliver and exit, whichever
 	// select branch runs.
@@ -591,13 +601,16 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 // newHTTPServer sets no WriteTimeout: it would cut off long SSE answers.
-// ChatTimeout bounds those instead.
-func newHTTPServer(addr string, h http.Handler) *http.Server {
+// ChatTimeout bounds those instead. Errors net/http reports itself (a
+// failed TLS handshake, a broken connection) go to logger, so they are
+// JSON records too, not plain text on stderr.
+func newHTTPServer(addr string, h http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
 }
 

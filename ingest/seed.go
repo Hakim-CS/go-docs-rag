@@ -3,7 +3,7 @@ package ingest
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +19,7 @@ import (
 // so a restart only embeds what changed. Sources are base names, as in
 // Watch and the eval. A file that fails is logged and skipped; Seed
 // returns an error only if it cannot list dir or read the store.
-func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.Store, logger *log.Logger) error {
+func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.Store, logger *slog.Logger) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read seed dir: %w", err)
@@ -41,7 +41,7 @@ func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.S
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			logger.Printf("seed %s: %v", name, err)
+			logger.ErrorContext(ctx, "seed file failed", "file", name, "err", err)
 			failed++
 			continue
 		}
@@ -51,13 +51,13 @@ func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.S
 			continue
 		}
 		if _, err := ProcessContent(ctx, name, raw, Options{}, embedder, store); err != nil {
-			logger.Printf("seed %s: %v", name, err)
+			logger.ErrorContext(ctx, "seed file failed", "file", name, "err", err)
 			failed++
 			continue
 		}
 		indexed++
 	}
-	logger.Printf("seeded %s: %d indexed, %d unchanged, %d failed (%s)",
-		dir, indexed, unchanged, failed, time.Since(start).Round(time.Millisecond))
+	logger.InfoContext(ctx, "seeded", "dir", dir, "indexed", indexed, "unchanged", unchanged, "failed", failed,
+		"duration_ms", time.Since(start).Milliseconds())
 	return nil
 }

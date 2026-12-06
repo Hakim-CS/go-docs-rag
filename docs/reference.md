@@ -20,12 +20,24 @@
 | `UPLOAD_API_KEY` | When set, `/api/upload`, `/api/upload/image` and `/api/caption` require `Authorization: Bearer <key>` (401 otherwise). When empty, those routes work only if `HTTP_ADDR` is a loopback address (`127.0.0.1`, `localhost`) and return 503 on any other bind. The chat page never sends the key, so it shows its upload buttons only when they work: a database is configured, no key is set and the bind is loopback (the image button also needs `IMAGES_DIR`). Otherwise upload with `curl` (below). |
 | `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). The query rewrite has its own 15 s limit and then falls back to the last user message. |
 | `RATE_LIMIT_PER_MIN` | Requests per minute per client IP, counted across the chat and upload routes together (default 30; 429 when exceeded). The key is the TCP peer address, so behind a reverse proxy all clients share one budget. |
+| `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
 
 Changing the embedding model or dimension requires a fresh table: `docker compose down -v` (this deletes the local database volume) and re-ingest. Changing the document prefix only needs a re-ingest; the app logs a warning at startup when stored chunks were embedded differently.
 
 ## Database
 
 The schema is versioned SQL in `db/migrations/`, embedded in the binary. At startup the app applies the files the database doesn't have yet, each in one transaction together with its row in `schema_migrations`, under a Postgres advisory lock, so replicas that start at the same time take turns. A database created before migrations existed is adopted in place: migration 1 only creates what is missing. If the database is at a newer version than the binary (after a rollback), the app refuses to start; run the newer release. Migrations only go forward: a mistake is fixed by a new migration.
+
+## Logs
+
+The app writes JSON to stderr, one record per line (stdout is left to the terminal chat). Levels:
+
+- `error`: the server or a dependency failed (database, embedding or chat endpoint, a panic).
+- `warn`: a request was refused for a reason worth a look (the injection filter, an unreadable body), or something degraded (a mismatched embedding scheme).
+- `info`: normal work: one access line per request, startup, indexing.
+- `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds.
+
+Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`. It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
 
 ## HTTP API
 
@@ -40,7 +52,7 @@ The schema is versioned SQL in `db/migrations/`, embedded in the binary. At star
 | `GET` | `/healthz` | Liveness: the process is up. |
 | `GET` | `/readyz` | Readiness: 200 when the vector store answers a ping within 2 s, 503 otherwise. |
 
-The upload and caption routes need the key described under `UPLOAD_API_KEY`. The chat and upload routes are rate-limited per client IP. Error responses carry a generic message; the details go to the server log.
+Every response carries an `X-Request-Id` header (see [Logs](#logs)). The upload and caption routes need the key described under `UPLOAD_API_KEY`. The chat and upload routes are rate-limited per client IP. Error responses carry a generic message; the details go to the server log.
 
 ```sh
 curl -H "Authorization: Bearer $UPLOAD_API_KEY" -F file=@notes.md http://127.0.0.1:8080/api/upload

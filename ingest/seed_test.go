@@ -5,8 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
-	"log"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -65,7 +64,7 @@ func (s *memStore) SourceVersions(context.Context) (map[string]vector.SourceVers
 	return out, nil
 }
 
-var quiet = log.New(io.Discard, "", 0)
+var quiet = slog.New(slog.DiscardHandler)
 
 func writeFiles(t *testing.T, dir string, files map[string]string) {
 	t.Helper()

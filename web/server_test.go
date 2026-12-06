@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -182,7 +183,7 @@ func TestInjectionDefenseRejectsUnreadableBodies(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			called := false
-			h := InjectionDefense(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+			h := newTestServer(t, "", Options{}).injectionDefense(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodPost, "/api/upload", strings.NewReader(c.body))
 			if c.contentType != "" {
@@ -230,7 +231,7 @@ func TestInjectionDefenseScansEveryTurnAndAllText(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			called := false
-			h := InjectionDefense(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+			h := newTestServer(t, "", Options{}).injectionDefense(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, c.req)
 			if blocked := w.Code == http.StatusBadRequest && !called; blocked != c.blocked {
@@ -379,7 +380,7 @@ func TestChatStreamTimesOut(t *testing.T) {
 // WriteTimeout would cut off long SSE streams, so only the idle and
 // header timeouts are set.
 func TestHTTPServerTimeouts(t *testing.T) {
-	srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler())
+	srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler(), slog.New(slog.DiscardHandler))
 	if srv.IdleTimeout <= 0 || srv.ReadHeaderTimeout <= 0 {
 		t.Fatalf("IdleTimeout = %v, ReadHeaderTimeout = %v; want both set", srv.IdleTimeout, srv.ReadHeaderTimeout)
 	}

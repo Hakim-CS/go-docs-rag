@@ -5,6 +5,7 @@ package config
 
 import (
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -74,6 +75,10 @@ type Config struct {
 	// Mode is ModeREPL (terminal chat in the foreground) or ModeServe
 	// (web server and watcher only, for containers without a TTY).
 	Mode string
+
+	// LogLevel is debug, info, warn or error (any case). Query text is
+	// logged only at debug: it can name private code.
+	LogLevel string
 }
 
 // Run modes for cmd/rag, set by RAG_MODE or the -serve flag.
@@ -81,6 +86,20 @@ const (
 	ModeREPL  = "repl"
 	ModeServe = "serve"
 )
+
+// logLevels maps the accepted LOG_LEVEL values to slog levels.
+var logLevels = map[string]slog.Level{
+	"debug": slog.LevelDebug,
+	"info":  slog.LevelInfo,
+	"warn":  slog.LevelWarn,
+	"error": slog.LevelError,
+}
+
+// SlogLevel returns LogLevel as a slog.Level. Validate rejects unknown
+// values; they would map to info.
+func (c Config) SlogLevel() slog.Level {
+	return logLevels[strings.ToLower(c.LogLevel)]
+}
 
 // DefaultMinScore was chosen from the eval run recorded in
 // eval/baseline.json (nomic-embed-text over corpus/).
@@ -113,6 +132,9 @@ func (c Config) Validate() error {
 	case c.Mode != ModeREPL && c.Mode != ModeServe:
 		return errors.New(`RAG_MODE must be "repl" or "serve"`)
 	}
+	if _, ok := logLevels[strings.ToLower(c.LogLevel)]; !ok {
+		return errors.New("LOG_LEVEL must be debug, info, warn or error")
+	}
 	return nil
 }
 
@@ -144,6 +166,7 @@ func Load() Config {
 		ChatTimeout:             durationOr(os.Getenv("CHAT_TIMEOUT"), 120*time.Second),
 		RateLimitPerMin:         atoiOr(os.Getenv("RATE_LIMIT_PER_MIN"), 30),
 		Mode:                    envOr("RAG_MODE", ModeREPL),
+		LogLevel:                envOr("LOG_LEVEL", "info"),
 	}
 
 	// Reuse the chat endpoint for embeddings unless one is set. The chat

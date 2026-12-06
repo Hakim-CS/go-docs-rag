@@ -1,13 +1,14 @@
 package config
 
 import (
+	"log/slog"
 	"testing"
 	"time"
 )
 
 func TestLoadAppliesSafeDefaults(t *testing.T) {
 	for _, k := range []string{"OPENAI_BASE_URL", "OPENAI_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM",
-		"UPLOAD_API_KEY", "CHAT_TIMEOUT", "RATE_LIMIT_PER_MIN"} {
+		"UPLOAD_API_KEY", "CHAT_TIMEOUT", "RATE_LIMIT_PER_MIN", "LOG_LEVEL"} {
 		t.Setenv(k, "")
 	}
 	c := Load()
@@ -37,7 +38,8 @@ func TestLoadReadsServerLimits(t *testing.T) {
 
 func TestValidateRejectsNonPositiveLimits(t *testing.T) {
 	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
-		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL}
+		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL,
+		LogLevel: "info"}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
@@ -52,7 +54,7 @@ func TestValidateRejectsNonPositiveLimits(t *testing.T) {
 }
 
 func TestValidateRejectsSameDirectories(t *testing.T) {
-	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", HTTPAddr: ":8080", IngestDir: "docs", ProcessedDir: "docs", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL}
+	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", HTTPAddr: ":8080", IngestDir: "docs", ProcessedDir: "docs", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL, LogLevel: "info"}
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected same-directory validation error")
 	}
@@ -74,7 +76,7 @@ func TestLoadReadsMode(t *testing.T) {
 func TestValidateRejectsUnknownMode(t *testing.T) {
 	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
 		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
-		Mode: "server"}
+		Mode: "server", LogLevel: "info"}
 	if err := c.Validate(); err == nil {
 		t.Fatal(`RAG_MODE "server" accepted`)
 	}
@@ -96,8 +98,41 @@ func TestLoadReadsSeedDir(t *testing.T) {
 func TestValidateRejectsSeedDirEqualToIngestDir(t *testing.T) {
 	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
 		HTTPAddr: ":8080", IngestDir: "./docs", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
-		Mode: ModeREPL, SeedDir: "docs/"}
+		Mode: ModeREPL, SeedDir: "docs/", LogLevel: "info"}
 	if err := c.Validate(); err == nil {
 		t.Fatal("SEED_DIR equal to INGEST_DIR accepted")
+	}
+}
+
+func TestLoadReadsLogLevel(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "")
+	if c := Load(); c.LogLevel != "info" || c.SlogLevel() != slog.LevelInfo {
+		t.Fatalf("default LogLevel = %q (%v), want info", c.LogLevel, c.SlogLevel())
+	}
+	t.Setenv("LOG_LEVEL", "DEBUG")
+	if c := Load(); c.SlogLevel() != slog.LevelDebug {
+		t.Fatalf("LOG_LEVEL=DEBUG gives %v, want DEBUG", c.SlogLevel())
+	}
+}
+
+// A typo must not silently log at another level: "verbose" would hide
+// nothing and "warning" would quietly drop every info line.
+func TestValidateRejectsUnknownLogLevel(t *testing.T) {
+	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
+		Mode: ModeREPL}
+	for _, level := range []string{"debug", "info", "warn", "error", "Warn"} {
+		c := base
+		c.LogLevel = level
+		if err := c.Validate(); err != nil {
+			t.Errorf("LOG_LEVEL %q rejected: %v", level, err)
+		}
+	}
+	for _, level := range []string{"verbose", "warning", "info+1", ""} {
+		c := base
+		c.LogLevel = level
+		if err := c.Validate(); err == nil {
+			t.Errorf("LOG_LEVEL %q accepted", level)
+		}
 	}
 }

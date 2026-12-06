@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/vector"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +23,7 @@ const debounceDelay = 500 * time.Millisecond
 // Watch ingests existing files in opts.SourceDir, then every file
 // created or written there until ctx is cancelled. Successfully
 // ingested files are moved to opts.ProcessedDir.
-func Watch(ctx context.Context, opts Options, embedder llm.Embedder, store vector.Store, logger *log.Logger) error {
+func Watch(ctx context.Context, opts Options, embedder llm.Embedder, store vector.Store, logger *slog.Logger) error {
 	if filepath.Clean(opts.SourceDir) == filepath.Clean(opts.ProcessedDir) {
 		return errors.New("source and processed directories must differ")
 	}
@@ -51,15 +51,15 @@ func Watch(ctx context.Context, opts Options, embedder llm.Embedder, store vecto
 
 	handle := func(path string) {
 		if _, err := ProcessFile(ctx, path, opts, embedder, store); err != nil {
-			logger.Printf("process %s: %v", filepath.Base(path), err)
+			logger.ErrorContext(ctx, "ingest failed", "file", filepath.Base(path), "err", err)
 			return
 		}
 		dst := filepath.Join(opts.ProcessedDir, filepath.Base(path))
 		if err := os.Rename(path, dst); err != nil {
-			logger.Printf("move %s to processed: %v", filepath.Base(path), err)
+			logger.ErrorContext(ctx, "move to processed failed", "file", filepath.Base(path), "err", err)
 			return
 		}
-		logger.Printf("ingested %s", filepath.Base(path))
+		logger.InfoContext(ctx, "ingested", "file", filepath.Base(path))
 	}
 
 	entries, err := os.ReadDir(opts.SourceDir)
@@ -117,7 +117,7 @@ func Watch(ctx context.Context, opts Options, embedder llm.Embedder, store vecto
 			if !ok {
 				return nil
 			}
-			logger.Printf("watcher error: %v", err)
+			logger.ErrorContext(ctx, "watcher error", "err", err)
 		}
 	}
 }

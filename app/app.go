@@ -15,7 +15,7 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/vector"
 	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
 	"github.com/Hakim-CS/go-docs-rag/web"
-	"log"
+	"log/slog"
 	"os"
 	"sync"
 
@@ -26,8 +26,9 @@ import (
 // the REPL, or in serve mode the web server. When that exits (or ctx is
 // cancelled) everything is shut down before Run returns.
 func Run(parent context.Context, cfg config.Config) error {
-	// Status lines go to stderr so they don't interleave with chat on stdout.
-	logger := log.New(os.Stderr, "[rag] ", log.LstdFlags)
+	// JSON on stderr: one record per line for a log collector, and apart
+	// from the chat on stdout.
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.SlogLevel()}))
 
 	ctx, cancel := context.WithCancel(parent)
 	// close the database and finish the thread
@@ -39,7 +40,7 @@ func Run(parent context.Context, cfg config.Config) error {
 	// Without a database the app still chats, just without retrieval.
 	pool, err := openDatabase(ctx, cfg)
 	if err != nil {
-		logger.Printf("vector store disabled: %v", err)
+		logger.Error("vector store disabled, chat works without retrieval", "err", err)
 	}
 
 	var wg sync.WaitGroup
@@ -51,24 +52,24 @@ func Run(parent context.Context, cfg config.Config) error {
 		defer pool.Close()
 		pg := pgvector.New(pool)
 		store = pg
-		logger.Printf("vector store ready")
+		logger.Info("vector store ready")
 		// A mismatch still returns results, just worse ones, so say so.
 		if err := pg.CheckScheme(ctx, embedder.Scheme()); err != nil {
-			logger.Printf("warning: %v", err)
+			logger.Warn("embedding scheme mismatch", "err", err)
 		}
 
 		wg.Go(func() {
 			opts := ingest.Options{SourceDir: cfg.IngestDir, ProcessedDir: cfg.ProcessedDir}
 			if err := ingest.Watch(ctx, opts, embedder, store, logger); err != nil && ctx.Err() == nil {
-				logger.Printf("watcher stopped: %v", err)
+				logger.Error("watcher stopped", "err", err)
 			}
 		})
-		logger.Printf("watching %s for new documents", cfg.IngestDir)
+		logger.Info("watching for new documents", "dir", cfg.IngestDir)
 
 		if cfg.SeedDir != "" {
 			wg.Go(func() {
 				if err := ingest.Seed(ctx, cfg.SeedDir, embedder, store, logger); err != nil && ctx.Err() == nil {
-					logger.Printf("seeding %s stopped: %v", cfg.SeedDir, err)
+					logger.Error("seeding stopped", "dir", cfg.SeedDir, "err", err)
 				}
 			})
 		}
@@ -88,12 +89,13 @@ func Run(parent context.Context, cfg config.Config) error {
 		UploadAPIKey:     cfg.UploadAPIKey,
 		ChatTimeout:      cfg.ChatTimeout,
 		RateLimitPerMin:  cfg.RateLimitPerMin,
+		Logger:           logger,
 	})
 	if cfg.Mode == config.ModeServe {
 		// The server is the whole process here, so a failure to start or
 		// listen ends Run instead of leaving it idle.
 		if err == nil {
-			logger.Printf("web chat at http://%s/chat", cfg.HTTPAddr)
+			logger.Info("web chat ready", "url", "http://"+cfg.HTTPAddr+"/chat")
 			err = srv.Run(ctx)
 		}
 		cancel()
@@ -104,14 +106,14 @@ func Run(parent context.Context, cfg config.Config) error {
 		return nil
 	}
 	if err != nil {
-		logger.Printf("web server disabled: %v", err)
+		logger.Error("web server disabled", "err", err)
 	} else {
 		wg.Go(func() {
 			if err := srv.Run(ctx); err != nil && ctx.Err() == nil {
-				logger.Printf("web server stopped: %v", err)
+				logger.Error("web server stopped", "err", err)
 			}
 		})
-		logger.Printf("web chat at http://%s/chat", cfg.HTTPAddr)
+		logger.Info("web chat ready", "url", "http://"+cfg.HTTPAddr+"/chat")
 	}
 
 	replErr := chat.RunREPL(ctx, client, retriever, chat.Options{
