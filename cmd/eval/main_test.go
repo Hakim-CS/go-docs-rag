@@ -179,7 +179,6 @@ func (stubStore) SourceVersions(context.Context) (map[string]vector.SourceVersio
 	return nil, nil
 }
 func (stubStore) Ping(context.Context) error { return nil }
-func (stubStore) Close() error               { return nil }
 
 // The sweep gates one unfiltered run instead of querying again at every
 // floor. That only measures what ships while it agrees with the retriever,

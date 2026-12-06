@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/Hakim-CS/go-docs-rag/config"
+	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/rag"
@@ -161,11 +162,12 @@ func run(o options) error {
 		return errors.New(`-split must be "dev" or "test"`)
 	}
 
-	store, err := pgvector.New(ctx, pgvector.Options{DSN: dsn, EmbeddingDim: cfg.EmbeddingDim})
+	pool, err := db.Open(ctx, dsn, cfg.EmbeddingDim)
 	if err != nil {
 		return err
 	}
-	defer store.Close()
+	defer pool.Close()
+	store := pgvector.New(pool)
 	embedder := llm.NewEmbedder(cfg)
 
 	if !o.skipIngest {

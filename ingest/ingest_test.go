@@ -27,7 +27,6 @@ func (s *recordingStore) SourceVersions(context.Context) (map[string]vector.Sour
 	return nil, nil
 }
 func (s *recordingStore) Ping(context.Context) error { return nil }
-func (s *recordingStore) Close() error               { return nil }
 
 // go doc output is split per declaration, not into byte windows.
 func TestIndexSplitsGoDocOnDeclarations(t *testing.T) {

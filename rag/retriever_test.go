@@ -26,7 +26,6 @@ func (stubStore) SourceVersions(context.Context) (map[string]vector.SourceVersio
 	return nil, nil
 }
 func (stubStore) Ping(context.Context) error { return nil }
-func (stubStore) Close() error               { return nil }
 
 func hit(id string, score float32) vector.Result {
 	return vector.Result{Document: vector.Document{ID: id}, Score: score}

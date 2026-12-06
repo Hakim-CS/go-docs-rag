@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/Hakim-CS/go-docs-rag/chat"
 	"github.com/Hakim-CS/go-docs-rag/config"
+	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/rag"
@@ -17,6 +18,8 @@ import (
 	"log"
 	"os"
 	"sync"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Run starts the background services and blocks on the foreground one:
@@ -33,22 +36,25 @@ func Run(parent context.Context, cfg config.Config) error {
 	client := llm.New(cfg)
 	embedder := llm.NewEmbedder(cfg)
 
-	// Without a store the app still chats, just without retrieval.
-	store, err := openStore(ctx, cfg)
+	// Without a database the app still chats, just without retrieval.
+	pool, err := openDatabase(ctx, cfg)
 	if err != nil {
 		logger.Printf("vector store disabled: %v", err)
 	}
 
 	var wg sync.WaitGroup
 	var retriever *rag.Retriever
-	if store != nil {
-		defer store.Close()
+	// An interface holding a nil *pgvector.Store would not be nil, so
+	// store is only set when there is a pool.
+	var store vector.Store
+	if pool != nil {
+		defer pool.Close()
+		pg := pgvector.New(pool)
+		store = pg
 		logger.Printf("vector store ready")
 		// A mismatch still returns results, just worse ones, so say so.
-		if pg, ok := store.(*pgvector.Store); ok {
-			if err := pg.CheckScheme(ctx, embedder.Scheme()); err != nil {
-				logger.Printf("warning: %v", err)
-			}
+		if err := pg.CheckScheme(ctx, embedder.Scheme()); err != nil {
+			logger.Printf("warning: %v", err)
 		}
 
 		wg.Go(func() {
@@ -117,20 +123,11 @@ func Run(parent context.Context, cfg config.Config) error {
 	return replErr
 }
 
-// openStore returns (nil, nil) when DATABASE_URL is unset: retrieval is
-// disabled, not broken. It returns an untyped nil on error so the
-// caller's "store != nil" check works (a typed nil *Store boxed in the
-// interface would be non-nil).
-func openStore(ctx context.Context, cfg config.Config) (vector.Store, error) {
+// openDatabase returns (nil, nil) when DATABASE_URL is unset: retrieval
+// is disabled, not broken.
+func openDatabase(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
 	if cfg.DatabaseURL == "" {
 		return nil, nil
 	}
-	s, err := pgvector.New(ctx, pgvector.Options{
-		DSN:          cfg.DatabaseURL,
-		EmbeddingDim: cfg.EmbeddingDim,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return s, nil
+	return db.Open(ctx, cfg.DatabaseURL, cfg.EmbeddingDim)
 }

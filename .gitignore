@@ -12,25 +12,5 @@
 /documents/images/*
 !/documents/images/.gitkeep
 
-# add graphify-out folder to gitignore
-/graphify-out
-graphify-out/**
-
-codex.md
-beginner-guide.md
-
-BEGINNER_GUIDE.md
-
 # Files ingested at runtime (the indexed corpus lives in corpus/)
 /documents/processed/
-
-CLAUDE.md
-
-.claude/**
-
-# Private learning notes (one per task/prompt)
-/learning/
-
-# Local agent config (not part of the project)
-AGENTS.md
-.codex/

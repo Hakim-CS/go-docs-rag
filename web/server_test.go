@@ -53,8 +53,6 @@ func (m *memStore) Ping(ctx context.Context) error {
 	return m.pingErr
 }
 
-func (m *memStore) Close() error { return nil }
-
 type fixedEmbedder struct{}
 
 func (fixedEmbedder) EmbedDocuments(_ context.Context, texts []string) ([][]float32, error) {

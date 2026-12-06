@@ -8,6 +8,7 @@
 !chat
 !cmd
 !config
+!db
 !ingest
 !llm
 !rag

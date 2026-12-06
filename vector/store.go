@@ -48,6 +48,4 @@ type Store interface {
 
 	// Ping checks that the backend is reachable now (used by /readyz).
 	Ping(ctx context.Context) error
-
-	Close() error
 }

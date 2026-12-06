@@ -3,11 +3,11 @@ package pgvector
 import (
 	"context"
 	"fmt"
+	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/vector"
 	"math"
 	"os"
 	"slices"
-	"strconv"
 	"testing"
 )
 
@@ -21,12 +21,12 @@ func openTest(t *testing.T) *Store {
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL not set")
 	}
-	s, err := New(context.Background(), Options{DSN: dsn, EmbeddingDim: testDim})
+	pool, err := db.Open(context.Background(), dsn, testDim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
-	return s
+	t.Cleanup(pool.Close)
+	return New(pool)
 }
 
 // cleanupSource deletes the sources' rows when the test ends, and fails
@@ -175,23 +175,12 @@ func TestQueryExactReturnsTrueNearestNeighbours(t *testing.T) {
 // pgvector's default hnsw.ef_search of 40 let HNSW miss the true nearest
 // neighbour for some questions (see README), so every connection in the
 // pool must search wider.
-func TestConnectionsSearchWiderThanPgvectorDefault(t *testing.T) {
-	s := openTest(t)
-	var got string
-	if err := s.pool.QueryRow(context.Background(), `SHOW hnsw.ef_search`).Scan(&got); err != nil {
-		t.Fatal(err)
-	}
-	if want := strconv.Itoa(efSearch); got != want {
-		t.Fatalf("hnsw.ef_search = %s, want %s", got, want)
-	}
-}
-
 func TestPingReachesTheDatabase(t *testing.T) {
 	s := openTest(t)
 	if err := s.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	s.Close()
+	s.pool.Close()
 	if err := s.Ping(context.Background()); err == nil {
 		t.Fatal("Ping on a closed pool succeeded")
 	}

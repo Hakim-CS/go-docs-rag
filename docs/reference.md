@@ -6,7 +6,7 @@
 | --- | --- |
 | `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | Chat endpoint. Ollama: `http://localhost:11434/v1`, key `ollama`. |
 | `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL` | Embedding endpoint; defaults to the chat endpoint. |
-| `EMBEDDING_DIM` | Must match the embedding model (768 for `nomic-embed-text`). Fixed into the schema on first run. |
+| `EMBEDDING_DIM` | Must match the embedding model (768 for `nomic-embed-text`). Fixed into the schema on first run; a later start with another value stops with an error that names both. |
 | `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_DOCUMENT_PREFIX` | Text prepended before embedding (default none; see the [prefix experiment](experiments.md#experiment-embedding-task-prefixes-no-significant-gain-not-shipped)). |
 | `RETRIEVAL_MIN_SCORE` | Similarity floor on the best retrieved chunk: below it the question counts as out of scope (default 0.55, 0 disables). |
 | `DATABASE_URL`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | App database; the compose file reads the password and publishes Postgres on `127.0.0.1:${POSTGRES_PORT:-5432}`. Change the port (and `DATABASE_URL`) if a local Postgres already uses 5432. |
@@ -22,6 +22,10 @@
 | `RATE_LIMIT_PER_MIN` | Requests per minute per client IP, counted across the chat and upload routes together (default 30; 429 when exceeded). The key is the TCP peer address, so behind a reverse proxy all clients share one budget. |
 
 Changing the embedding model or dimension requires a fresh table: `docker compose down -v` (this deletes the local database volume) and re-ingest. Changing the document prefix only needs a re-ingest; the app logs a warning at startup when stored chunks were embedded differently.
+
+## Database
+
+The schema is versioned SQL in `db/migrations/`, embedded in the binary. At startup the app applies the files the database doesn't have yet, each in one transaction together with its row in `schema_migrations`, under a Postgres advisory lock, so replicas that start at the same time take turns. A database created before migrations existed is adopted in place: migration 1 only creates what is missing. If the database is at a newer version than the binary (after a rollback), the app refuses to start; run the newer release. Migrations only go forward: a mistake is fixed by a new migration.
 
 ## HTTP API
 
@@ -57,3 +61,5 @@ go test -race ./...
 # include the Postgres integration test:
 TEST_DATABASE_URL=postgres://rag:eval@localhost:5433/rag_eval?sslmode=disable go test ./...
 ```
+
+The migration tests create and drop their own databases on that server, so its user needs `CREATEDB` (the compose and CI users are superusers).

@@ -1,8 +1,8 @@
 // Package pgvector implements vector.Store on Postgres with the
 // pgvector extension: one documents table, an HNSW cosine index, and
-// JSONB metadata. The schema is created idempotently on startup; the
-// embedding dimension is baked into the column type, so changing
-// models means recreating the table.
+// JSONB metadata. The schema comes from the db package's migrations;
+// the embedding dimension is baked into the column type, so changing
+// models means a new database.
 package pgvector
 
 import (
@@ -17,96 +17,16 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
-	pgxvec "github.com/pgvector/pgvector-go/pgx"
 )
-
-// efSearch is hnsw.ef_search on every connection. pgvector's default of 40
-// returned a different top-5 than exact search for 7-10% of the eval
-// questions whenever the index was used, and which questions changed with
-// how the graph was built. 400 matched exact search on every index state
-// tried; 800 keeps a margin. See README.
-const efSearch = 800
-
-type Options struct {
-	// DSN is a libpq-style connection string.
-	DSN          string
-	EmbeddingDim int
-}
 
 type Store struct {
 	pool *pgxpool.Pool
 }
 
-// New connects, registers the vector type on every pooled connection,
-// and ensures the schema exists.
-func New(ctx context.Context, opts Options) (*Store, error) {
-	if opts.DSN == "" {
-		return nil, errors.New("pgvector: DSN is required")
-	}
-	if opts.EmbeddingDim <= 0 {
-		return nil, errors.New("pgvector: EmbeddingDim must be > 0")
-	}
-
-	cfg, err := pgxpool.ParseConfig(opts.DSN)
-	if err != nil {
-		return nil, fmt.Errorf("parse DSN: %w", err)
-	}
-
-	// The extension must exist before the pool connects: RegisterTypes
-	// in AfterConnect looks up the vector OID and fails on a fresh DB.
-	if err := ensureExtension(ctx, opts.DSN); err != nil {
-		return nil, fmt.Errorf("install extension: %w", err)
-	}
-	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if err := pgxvec.RegisterTypes(ctx, conn); err != nil {
-			return err
-		}
-		_, err := conn.Exec(ctx, fmt.Sprintf("SET hnsw.ef_search = %d", efSearch))
-		return err
-	}
-
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
-	}
-
-	s := &Store{pool: pool}
-	if err := s.migrate(ctx, opts.EmbeddingDim); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
-	}
-	return s, nil
-}
-
-func ensureExtension(ctx context.Context, dsn string) error {
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		return err
-	}
-	defer conn.Close(ctx)
-	_, err = conn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector")
-	return err
-}
-
-func (s *Store) migrate(ctx context.Context, dim int) error {
-	stmts := []string{
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS documents (
-			id         TEXT PRIMARY KEY,
-			content    TEXT NOT NULL,
-			metadata   JSONB NOT NULL DEFAULT '{}'::jsonb,
-			embedding  vector(%d) NOT NULL,
-			created_at TIMESTAMPTZ NOT NULL DEFAULT now())`, dim),
-		`CREATE INDEX IF NOT EXISTS documents_embedding_idx
-			ON documents USING hnsw (embedding vector_cosine_ops)`,
-		`CREATE INDEX IF NOT EXISTS documents_source_idx
-			ON documents ((metadata->>'source'))`,
-	}
-	for _, q := range stmts {
-		if _, err := s.pool.Exec(ctx, q); err != nil {
-			return fmt.Errorf("exec: %w", err)
-		}
-	}
-	return nil
+// New returns a store on pool, which db.Open has migrated and configured.
+// The store does not own the pool: whoever opened it closes it.
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool}
 }
 
 // ReplaceSource deletes the source's old chunks and inserts docs in one
@@ -305,9 +225,4 @@ func (s *Store) Reset(ctx context.Context) error {
 // Ping acquires a pooled connection and round-trips to the server.
 func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
-}
-
-func (s *Store) Close() error {
-	s.pool.Close()
-	return nil
 }
