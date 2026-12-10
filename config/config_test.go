@@ -136,3 +136,37 @@ func TestValidateRejectsUnknownLogLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadReadsMetricsAddr(t *testing.T) {
+	t.Setenv("METRICS_ADDR", "")
+	if c := Load(); c.MetricsAddr != "" {
+		t.Fatalf("default MetricsAddr = %q, want empty (off)", c.MetricsAddr)
+	}
+	t.Setenv("METRICS_ADDR", "127.0.0.1:9090")
+	if c := Load(); c.MetricsAddr != "127.0.0.1:9090" {
+		t.Fatalf("MetricsAddr = %q", c.MetricsAddr)
+	}
+}
+
+// The metrics listener must not take the web server's port: on Linux
+// 0.0.0.0:8080 and 127.0.0.1:8080 collide too, so the check compares
+// ports, not whole addresses.
+func TestValidateRejectsMetricsAddrEqualToHTTPAddr(t *testing.T) {
+	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+		HTTPAddr: "127.0.0.1:8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
+		Mode: ModeREPL, LogLevel: "info"}
+	for _, addr := range []string{"", "127.0.0.1:9090", "0.0.0.0:9090", ":9090"} {
+		c := base
+		c.MetricsAddr = addr
+		if err := c.Validate(); err != nil {
+			t.Errorf("METRICS_ADDR %q rejected: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:8080", "0.0.0.0:8080", ":8080", "localhost:8080", "9090", "localhost"} {
+		c := base
+		c.MetricsAddr = addr
+		if err := c.Validate(); err == nil {
+			t.Errorf("METRICS_ADDR %q accepted next to HTTP_ADDR %q", addr, base.HTTPAddr)
+		}
+	}
+}

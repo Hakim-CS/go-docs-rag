@@ -20,6 +20,8 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 )
 
 // Run starts the background services and blocks on the foreground one:
@@ -80,6 +82,22 @@ func Run(parent context.Context, cfg config.Config) error {
 		})
 	}
 
+	// One registry for every metric of the process; nil when METRICS_ADDR
+	// is unset. It is typed as an interface only when set: a nil
+	// *prometheus.Registry in a Registerer would not be nil.
+	var metrics prometheus.Registerer
+	if cfg.MetricsAddr != "" {
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+		metrics = reg
+		wg.Go(func() {
+			if err := web.RunMetrics(ctx, cfg.MetricsAddr, reg, logger); err != nil && ctx.Err() == nil {
+				logger.Error("metrics server stopped", "err", err)
+			}
+		})
+		logger.Info("metrics ready", "url", "http://"+cfg.MetricsAddr+"/metrics")
+	}
+
 	srv, err := web.New(client, embedder, retriever, web.Options{
 		SystemPromptFile: cfg.SystemPromptFile,
 		Store:            store,
@@ -90,6 +108,7 @@ func Run(parent context.Context, cfg config.Config) error {
 		ChatTimeout:      cfg.ChatTimeout,
 		RateLimitPerMin:  cfg.RateLimitPerMin,
 		Logger:           logger,
+		Metrics:          metrics,
 	})
 	if cfg.Mode == config.ModeServe {
 		// The server is the whole process here, so a failure to start or

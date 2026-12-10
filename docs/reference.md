@@ -21,6 +21,7 @@
 | `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). The query rewrite has its own 15 s limit and then falls back to the last user message. |
 | `RATE_LIMIT_PER_MIN` | Requests per minute per client IP, counted across the chat and upload routes together (default 30; 429 when exceeded). The key is the TCP peer address, so behind a reverse proxy all clients share one budget. |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
+| `METRICS_ADDR` | Address of a second listener that serves only `/metrics` (Prometheus format), for example `127.0.0.1:9090`. Must use another port than `HTTP_ADDR`. Default empty (off). The compose file sets `0.0.0.0:9090` without publishing it. See [Metrics](#metrics). |
 
 Changing the embedding model or dimension requires a fresh table: `docker compose down -v` (this deletes the local database volume) and re-ingest. Changing the document prefix only needs a re-ingest; the app logs a warning at startup when stored chunks were embedded differently.
 
@@ -38,6 +39,18 @@ The app writes JSON to stderr, one record per line (stdout is left to the termin
 - `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds.
 
 Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`. It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
+
+## Metrics
+
+With `METRICS_ADDR` set, the app serves Prometheus metrics at `/metrics` on that address only; the public address answers `/metrics` with 404. Metrics name every route and show the traffic, so keep the address private: the compose file sets it but does not publish the port, so only a scraper on the compose network reaches it.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `http_request_duration_seconds` | histogram, buckets 5 ms to 120 s (chat streams last up to `CHAT_TIMEOUT`) | `method`, `route`, `code` |
+| `http_requests_in_flight` | gauge | none |
+| `go_*`, `process_*` | Go runtime and process (CPU, memory, open files) | none |
+
+`route` is the same value as in the access log: the matched pattern (`/images/*`, not the file name) or `unmatched`. `method` is one of the standard methods or `other`. Both are bounded, so random paths and invented methods can't create new series.
 
 ## HTTP API
 

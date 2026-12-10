@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,6 +80,11 @@ type Config struct {
 	// LogLevel is debug, info, warn or error (any case). Query text is
 	// logged only at debug: it can name private code.
 	LogLevel string
+
+	// MetricsAddr, when set, serves Prometheus metrics at /metrics on its
+	// own listener, so the public port never shows them. Empty turns
+	// metrics off.
+	MetricsAddr string
 }
 
 // Run modes for cmd/rag, set by RAG_MODE or the -serve flag.
@@ -135,6 +141,22 @@ func (c Config) Validate() error {
 	if _, ok := logLevels[strings.ToLower(c.LogLevel)]; !ok {
 		return errors.New("LOG_LEVEL must be debug, info, warn or error")
 	}
+	return c.validateMetricsAddr()
+}
+
+// validateMetricsAddr compares ports, not whole addresses: on Linux
+// 0.0.0.0:8080 and 127.0.0.1:8080 can't both listen either.
+func (c Config) validateMetricsAddr() error {
+	if c.MetricsAddr == "" {
+		return nil
+	}
+	_, port, err := net.SplitHostPort(c.MetricsAddr)
+	if err != nil || port == "" {
+		return errors.New("METRICS_ADDR must be host:port, e.g. 127.0.0.1:9090")
+	}
+	if _, httpPort, err := net.SplitHostPort(c.HTTPAddr); err == nil && port == httpPort {
+		return errors.New("METRICS_ADDR must use another port than HTTP_ADDR")
+	}
 	return nil
 }
 
@@ -167,6 +189,7 @@ func Load() Config {
 		RateLimitPerMin:         atoiOr(os.Getenv("RATE_LIMIT_PER_MIN"), 30),
 		Mode:                    envOr("RAG_MODE", ModeREPL),
 		LogLevel:                envOr("LOG_LEVEL", "info"),
+		MetricsAddr:             os.Getenv("METRICS_ADDR"),
 	}
 
 	// Reuse the chat endpoint for embeddings unless one is set. The chat

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -50,9 +51,9 @@ func (h requestIDHandler) WithGroup(name string) slog.Handler {
 }
 
 // observe gives each request an ID, turns a panic into a 500 and one
-// JSON record, and logs one line per request. It is the outermost
-// middleware, so the line also covers what the inner ones answer, such
-// as the rate limiter's 429s.
+// JSON record, and logs one line and records the metrics per request. It
+// is the outermost middleware, so both also cover what the inner ones
+// answer, such as the rate limiter's 429s.
 func (s *Server) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -64,6 +65,9 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
 		// The wrapper keeps http.Flusher, which the chat stream needs.
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		if s.metrics != nil {
+			s.metrics.inFlight.Inc()
+		}
 
 		defer func() {
 			v := recover()
@@ -73,7 +77,13 @@ func (s *Server) observe(next http.Handler) http.Handler {
 				// sees a cut-off body.
 				ww.WriteHeader(http.StatusInternalServerError)
 			}
-			s.logRequest(ctx, r, ww, time.Since(start))
+			d := time.Since(start)
+			route, status := routePattern(ctx), responseStatus(ww)
+			s.logRequest(ctx, r, route, status, ww.BytesWritten(), d)
+			if s.metrics != nil {
+				s.metrics.inFlight.Dec()
+				s.metrics.duration.WithLabelValues(metricMethod(r.Method), route, strconv.Itoa(status)).Observe(d.Seconds())
+			}
 			if v == http.ErrAbortHandler {
 				panic(v) // net/http's way to abort a response, not a failure
 			}
@@ -85,12 +95,7 @@ func (s *Server) observe(next http.Handler) http.Handler {
 // logRequest writes the access line. It names the matched route pattern
 // next to the path, and leaves out the query string (it can name private
 // code) and every header (Authorization holds a key).
-func (s *Server) logRequest(ctx context.Context, r *http.Request, ww middleware.WrapResponseWriter, d time.Duration) {
-	route := routePattern(ctx)
-	status := ww.Status()
-	if status == 0 { // nothing written, or flushed before WriteHeader: net/http sent 200
-		status = http.StatusOK
-	}
+func (s *Server) logRequest(ctx context.Context, r *http.Request, route string, status, bytes int, d time.Duration) {
 	level := slog.LevelInfo
 	if route == "/healthz" || route == "/readyz" {
 		level = slog.LevelDebug // probes come every few seconds
@@ -100,10 +105,18 @@ func (s *Server) logRequest(ctx context.Context, r *http.Request, ww middleware.
 		slog.String("route", route),
 		slog.String("path", r.URL.Path),
 		slog.Int("status", status),
-		slog.Int("bytes", ww.BytesWritten()),
+		slog.Int("bytes", bytes),
 		slog.Float64("duration_ms", float64(d.Microseconds())/1000),
 		slog.String("remote_addr", r.RemoteAddr),
 	)
+}
+
+// responseStatus is the status the client got.
+func responseStatus(ww middleware.WrapResponseWriter) int {
+	if s := ww.Status(); s != 0 {
+		return s
+	}
+	return http.StatusOK // nothing written, or flushed before WriteHeader: net/http sent 200
 }
 
 // routePattern is the chi pattern the request matched, or "unmatched".

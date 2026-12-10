@@ -73,6 +73,9 @@ services:
       # The container listens on 0.0.0.0, so uploads work only with a key
       # (Authorization: Bearer <key>); unset, they stay off.
       UPLOAD_API_KEY: ${UPLOAD_API_KEY:-}
+      # Prometheus metrics, reachable only inside the compose network (no
+      # ports: entry), for a scraper running next to the app.
+      METRICS_ADDR: 0.0.0.0:9090
     ports:
       - "127.0.0.1:8080:8080"
 

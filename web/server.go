@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/httprate"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 //go:embed templates/*.gohtml
@@ -62,10 +63,14 @@ type Options struct {
 	// Logger receives the access lines and handler errors, each tagged
 	// with its request ID; nil discards them.
 	Logger *slog.Logger
+	// Metrics receives the HTTP request metrics; nil records none. New
+	// fails if they are already registered there.
+	Metrics prometheus.Registerer
 }
 
 type Server struct {
 	logger       *slog.Logger
+	metrics      *httpMetrics // nil: no HTTP metrics
 	client       *llm.Client
 	embedder     llm.Embedder
 	retriever    *rag.Retriever
@@ -96,9 +101,16 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	var metrics *httpMetrics
+	if opts.Metrics != nil {
+		if metrics, err = newHTTPMetrics(opts.Metrics); err != nil {
+			return nil, err
+		}
+	}
 
 	return &Server{
 		logger:       slog.New(requestIDHandler{logger.Handler()}),
+		metrics:      metrics,
 		client:       client,
 		embedder:     embedder,
 		retriever:    retriever,
@@ -583,8 +595,12 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 // comes from Options, not a parameter, because the upload guard decides
 // from it whether uploads without a key are safe.
 func (s *Server) Run(ctx context.Context) error {
-	srv := newHTTPServer(s.addr, s.Routes(), s.logger)
+	return serve(ctx, newHTTPServer(s.addr, s.Routes(), s.logger))
+}
 
+// serve runs srv until ctx is cancelled, then gives open requests 5 s to
+// finish.
+func serve(ctx context.Context, srv *http.Server) error {
 	// Buffered so the goroutine can always deliver and exit, whichever
 	// select branch runs.
 	errCh := make(chan error, 1)
