@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Hakim-CS/go-docs-rag/vector"
+	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -190,4 +192,279 @@ func (q *Queue) Status(ctx context.Context, name string) (SourceStatus, error) {
 		return SourceStatus{}, fmt.Errorf("source status: %w", err)
 	}
 	return st, nil
+}
+
+// MaxAttempts is how often a job is tried before it and its source are
+// marked failed. A lease that runs out counts as an attempt, so a text
+// that crashes its worker every time cannot loop forever.
+const MaxAttempts = 5
+
+const (
+	firstBackoff = 10 * time.Second
+	maxBackoff   = 10 * time.Minute
+	// maxErrorBytes caps a stored error: an embedding endpoint can answer
+	// with a whole HTML page.
+	maxErrorBytes = 1024
+)
+
+// ErrLeaseLost means the job is no longer this worker's: its lease ran
+// out and another worker took it, or it was failed. The worker must drop
+// it without writing anything.
+var ErrLeaseLost = errors.New("job lease lost")
+
+// Job is a claimed job and the text it indexes. ContentSHA256 is the
+// version the worker embeds; Complete writes only if it is still the
+// version wanted.
+type Job struct {
+	ID, SourceID                        int64
+	Name, Text, ContentSHA256, WorkerID string
+	Attempts                            int
+}
+
+// backoff is the wait before retry number attempt+1: 10 s, doubling,
+// capped at 10 min.
+func backoff(attempt int) time.Duration {
+	d := firstBackoff
+	for i := 1; i < attempt; i++ {
+		d *= 2
+		if d >= maxBackoff {
+			return maxBackoff
+		}
+	}
+	return d
+}
+
+// Claim takes the oldest runnable job for workerID and holds it for
+// lease: a queued job past its backoff, or a running one whose lease ran
+// out. It returns nil, nil when there is nothing to do. SKIP LOCKED lets
+// concurrent workers pass over a job another one is taking.
+func (q *Queue) Claim(ctx context.Context, workerID string, lease time.Duration) (*Job, error) {
+	if err := q.failDeadJobs(ctx); err != nil {
+		return nil, fmt.Errorf("claim: %w", err)
+	}
+	var job *Job
+	err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		var j Job
+		err := tx.QueryRow(ctx, `
+			UPDATE index_jobs
+			SET status = 'running', worker_id = $1, lease_until = now() + make_interval(secs => $2),
+			    attempts = attempts + 1, updated_at = now()
+			WHERE id = (
+				SELECT id FROM index_jobs
+				WHERE (status = 'queued' AND run_after <= now())
+				   OR (status = 'running' AND lease_until < now() AND attempts < $3)
+				ORDER BY run_after, id
+				LIMIT 1
+				FOR UPDATE SKIP LOCKED)
+			RETURNING id, source_id, worker_id, attempts`,
+			workerID, lease.Seconds(), MaxAttempts).
+			Scan(&j.ID, &j.SourceID, &j.WorkerID, &j.Attempts)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// A statement of its own, so it reads the text committed by now,
+		// not as of the moment the UPDATE above began. An Enqueue that
+		// commits in between then never pairs its new text with this job
+		// under the old hash.
+		if err := tx.QueryRow(ctx, `
+			SELECT name, raw_text, content_sha256 FROM sources WHERE id = $1`, j.SourceID).
+			Scan(&j.Name, &j.Text, &j.ContentSHA256); err != nil {
+			return err
+		}
+		job = &j
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim: %w", err)
+	}
+	return job, nil
+}
+
+// failDeadJobs fails the jobs whose lease ran out on their last attempt.
+// Their source is failed too, unless another job for it is still live
+// (a newer text, which may yet succeed). SKIP LOCKED on both rows: a
+// worker completing the job holds the source row, and waiting for it in
+// the opposite order could deadlock.
+func (q *Queue) failDeadJobs(ctx context.Context) error {
+	msg := fmt.Sprintf("lease expired on attempt %d of %d; the worker may have crashed on this text", MaxAttempts, MaxAttempts)
+	_, err := q.pool.Exec(ctx, `
+		WITH dead AS (
+			SELECT j.id, j.source_id
+			FROM index_jobs j JOIN sources s ON s.id = j.source_id
+			WHERE j.status = 'running' AND j.lease_until < now() AND j.attempts >= $1
+			FOR UPDATE OF j, s SKIP LOCKED
+		), failed AS (
+			UPDATE index_jobs j
+			SET status = 'failed', last_error = $2, lease_until = NULL, updated_at = now()
+			FROM dead WHERE j.id = dead.id
+			RETURNING j.source_id
+		)
+		UPDATE sources s
+		SET status = 'failed', last_error = $2, updated_at = now()
+		FROM failed f
+		WHERE s.id = f.source_id
+		  AND NOT EXISTS (
+			SELECT 1 FROM index_jobs o
+			WHERE o.source_id = s.id AND o.status IN ('queued', 'running')
+			  AND o.id NOT IN (SELECT id FROM dead))`,
+		MaxAttempts, msg)
+	return err
+}
+
+// Extend renews the lease of a job the worker still holds.
+func (q *Queue) Extend(ctx context.Context, job *Job, lease time.Duration) error {
+	tag, err := q.pool.Exec(ctx, `
+		UPDATE index_jobs SET lease_until = now() + make_interval(secs => $3), updated_at = now()
+		WHERE id = $1 AND worker_id = $2 AND status = 'running'`,
+		job.ID, job.WorkerID, lease.Seconds())
+	if err != nil {
+		return fmt.Errorf("extend job %d: %w", job.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+// Complete writes the job's chunks and marks the source indexed, in one
+// transaction with the source row locked. It writes nothing and returns
+// false when a newer text was enqueued since the claim (the job becomes
+// superseded; the newer text's job does the work), and ErrLeaseLost when
+// the job is no longer this worker's. The lock and the hash check keep a
+// stale text out, even from a worker whose lease ran out mid-embed.
+func (q *Queue) Complete(ctx context.Context, job *Job, docs []vector.Document) (bool, error) {
+	var written bool
+	err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		var wanted string
+		if err := tx.QueryRow(ctx, `
+			SELECT content_sha256 FROM sources WHERE id = $1 FOR UPDATE`, job.SourceID).
+			Scan(&wanted); err != nil {
+			return err
+		}
+		status := "done"
+		if wanted != job.ContentSHA256 {
+			status = "superseded"
+		}
+		if err := finishJob(ctx, tx, job, status, ""); err != nil {
+			return err
+		}
+		if status == "superseded" {
+			return nil
+		}
+		if err := pgvector.ReplaceSourceTx(ctx, tx, job.Name, docs); err != nil {
+			return err
+		}
+		scheme := q.scheme
+		if len(docs) > 0 {
+			scheme = docs[0].Metadata["embed_scheme"]
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE sources
+			SET status = 'indexed', embed_scheme = $2, chunks = $3, last_error = '',
+			    indexed_at = now(), updated_at = now()
+			WHERE id = $1`, job.SourceID, scheme, len(docs)); err != nil {
+			return err
+		}
+		written = true
+		return nil
+	})
+	if errors.Is(err, ErrLeaseLost) {
+		return false, err
+	}
+	if err != nil {
+		return false, fmt.Errorf("complete job %d: %w", job.ID, err)
+	}
+	return written, nil
+}
+
+// finishJob moves a running job the worker still holds to status.
+func finishJob(ctx context.Context, tx pgx.Tx, job *Job, status, lastError string) error {
+	tag, err := tx.Exec(ctx, `
+		UPDATE index_jobs SET status = $3, last_error = $4, lease_until = NULL, updated_at = now()
+		WHERE id = $1 AND worker_id = $2 AND status = 'running'`,
+		job.ID, job.WorkerID, status, lastError)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+// Fail records cause and queues the job again after a backoff. If a newer
+// text is already queued, retrying the old one is pointless: the job is
+// superseded. On the last attempt the job fails, and so does the source,
+// unless another job for it is still live.
+func (q *Queue) Fail(ctx context.Context, job *Job, cause error) error {
+	msg := errorText(cause)
+	err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		// The source row first, in the same order as Enqueue and Complete.
+		// Enqueue adds a queued job only under this lock, so the check
+		// below holds until commit.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM sources WHERE id = $1 FOR UPDATE`, job.SourceID); err != nil {
+			return err
+		}
+		var newer bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM index_jobs WHERE source_id = $1 AND status = 'queued')`,
+			job.SourceID).Scan(&newer); err != nil {
+			return err
+		}
+
+		switch {
+		case job.Attempts >= MaxAttempts:
+			if err := finishJob(ctx, tx, job, "failed", msg); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `
+				UPDATE sources SET status = 'failed', last_error = $2, updated_at = now()
+				WHERE id = $1 AND NOT EXISTS (
+					SELECT 1 FROM index_jobs
+					WHERE source_id = $1 AND id <> $3 AND status IN ('queued', 'running'))`,
+				job.SourceID, msg, job.ID)
+			return err
+		case newer:
+			return finishJob(ctx, tx, job, "superseded", msg)
+		default:
+			tag, err := tx.Exec(ctx, `
+				UPDATE index_jobs
+				SET status = 'queued', last_error = $3, lease_until = NULL,
+				    run_after = now() + make_interval(secs => $4), updated_at = now()
+				WHERE id = $1 AND worker_id = $2 AND status = 'running'`,
+				job.ID, job.WorkerID, msg, backoff(job.Attempts).Seconds())
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return ErrLeaseLost
+			}
+			return nil
+		}
+	})
+	if errors.Is(err, ErrLeaseLost) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("fail job %d: %w", job.ID, err)
+	}
+	return nil
+}
+
+// errorText makes cause storable: no NUL, valid UTF-8 (Postgres rejects
+// both), at most maxErrorBytes, cut on a rune boundary.
+func errorText(cause error) string {
+	s := strings.ReplaceAll(cause.Error(), "\x00", "")
+	s = strings.ToValidUTF8(s, "�")
+	if len(s) > maxErrorBytes {
+		n := maxErrorBytes
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	return s
 }

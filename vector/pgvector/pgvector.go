@@ -32,16 +32,18 @@ func New(pool *pgxpool.Pool) *Store {
 // ReplaceSource deletes the source's old chunks and inserts docs in one
 // transaction, so a failed insert leaves the previous version intact.
 func (s *Store) ReplaceSource(ctx context.Context, source string, docs []vector.Document) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return ReplaceSourceTx(ctx, tx, source, docs)
+	})
+}
+
+// ReplaceSourceTx is ReplaceSource inside the caller's transaction. The
+// job queue uses it to write chunks and mark the job done atomically,
+// under the lock that keeps a stale text from being written.
+func ReplaceSourceTx(ctx context.Context, tx pgx.Tx, source string, docs []vector.Document) error {
 	if source == "" {
 		return errors.New("pgvector: source is required")
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
 	if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE metadata->>'source' = $1`, source); err != nil {
 		return fmt.Errorf("delete %s: %w", source, err)
 	}
@@ -68,8 +70,7 @@ func (s *Store) ReplaceSource(ctx context.Context, source string, docs []vector.
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return fmt.Errorf("insert %s: %w", source, err)
 	}
-
-	return tx.Commit(ctx)
+	return nil
 }
 
 // Query returns the topK rows by cosine similarity (1 - cosine distance).

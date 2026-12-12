@@ -78,6 +78,34 @@ func TestReplaceSourceIsAtomic(t *testing.T) {
 	if n := countSource(t, s, src); n != 2 {
 		t.Fatalf("after failed replace: %d chunks, want the original 2", n)
 	}
+}
+
+// The job queue writes chunks inside its own transaction: when it rolls
+// back (for example, the text was superseded), nothing must remain.
+func TestReplaceSourceTxRollsBackWithCaller(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	const src = "__test_replace_tx__.txt"
+	cleanupSource(t, s, src)
+
+	if err := s.ReplaceSource(ctx, src, []vector.Document{doc(src+"#0", src, testDim)}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	three := []vector.Document{doc(src+"#0", src, testDim), doc(src+"#1", src, testDim), doc(src+"#2", src, testDim)}
+	if err := ReplaceSourceTx(ctx, tx, src, three); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := countSource(t, s, src); n != 1 {
+		t.Fatalf("after rollback: %d chunks, want the original 1", n)
+	}
 
 	if err := s.ReplaceSource(ctx, src, []vector.Document{doc(src+"#0", src, testDim)}); err != nil {
 		t.Fatal(err)
