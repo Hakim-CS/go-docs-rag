@@ -5,10 +5,9 @@ package ingest
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/vector"
 	"maps"
@@ -94,7 +93,7 @@ func index(ctx context.Context, source, text string, extra map[string]string, op
 	}
 
 	ingestedAt := time.Now().UTC().Format(time.RFC3339)
-	hash := contentHash(text)
+	hash := jobs.ContentHash(text)
 	docs := make([]vector.Document, len(chunks))
 	for i, c := range chunks {
 		meta := map[string]string{
@@ -118,12 +117,6 @@ func index(ctx context.Context, source, text string, extra map[string]string, op
 		return 0, err
 	}
 	return len(chunks), nil
-}
-
-// contentHash is the content_sha256 metadata of every chunk of text.
-func contentHash(text string) string {
-	sum := sha256.Sum256([]byte(text))
-	return hex.EncodeToString(sum[:])
 }
 
 // IsSupported reports whether name is a text format ingest can read.

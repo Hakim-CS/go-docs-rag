@@ -10,6 +10,7 @@
 !config
 !db
 !ingest
+!jobs
 !llm
 !rag
 !vector

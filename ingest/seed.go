@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/vector"
 )
@@ -45,7 +46,7 @@ func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.S
 			failed++
 			continue
 		}
-		want := vector.SourceVersion{EmbedScheme: embedder.Scheme(), ContentSHA256: contentHash(string(raw))}
+		want := vector.SourceVersion{EmbedScheme: embedder.Scheme(), ContentSHA256: jobs.ContentHash(string(raw))}
 		if v, ok := have[name]; ok && v == want {
 			unchanged++
 			continue

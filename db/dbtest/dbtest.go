@@ -40,6 +40,31 @@ func Fresh(t testing.TB) string {
 	return u.String()
 }
 
+// PreMigrationSchema is the schema as the code before versioned
+// migrations created it (embedding dimension 3). Upgrade tests build it,
+// insert chunks, and then migrate.
+var PreMigrationSchema = []string{
+	`CREATE EXTENSION IF NOT EXISTS vector`,
+	`CREATE TABLE IF NOT EXISTS documents (
+		id         TEXT PRIMARY KEY,
+		content    TEXT NOT NULL,
+		metadata   JSONB NOT NULL DEFAULT '{}'::jsonb,
+		embedding  vector(3) NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+	`CREATE INDEX IF NOT EXISTS documents_embedding_idx
+		ON documents USING hnsw (embedding vector_cosine_ops)`,
+	`CREATE INDEX IF NOT EXISTS documents_source_idx
+		ON documents ((metadata->>'source'))`,
+}
+
+// Exec runs each statement on dsn over a fresh connection.
+func Exec(t testing.TB, dsn string, sql ...string) {
+	t.Helper()
+	for _, q := range sql {
+		exec(t, dsn, q)
+	}
+}
+
 func exec(t testing.TB, dsn, sql string) {
 	t.Helper()
 	ctx := context.Background()

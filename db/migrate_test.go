@@ -154,21 +154,9 @@ func TestMigrateTwiceChangesNothing(t *testing.T) {
 func TestMigrateAdoptsPreMigrationDatabase(t *testing.T) {
 	conn := connect(t, dbtest.Fresh(t))
 	ctx := context.Background()
-	old := []string{
-		`CREATE EXTENSION IF NOT EXISTS vector`,
-		`CREATE TABLE IF NOT EXISTS documents (
-			id         TEXT PRIMARY KEY,
-			content    TEXT NOT NULL,
-			metadata   JSONB NOT NULL DEFAULT '{}'::jsonb,
-			embedding  vector(3) NOT NULL,
-			created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
-		`CREATE INDEX IF NOT EXISTS documents_embedding_idx
-			ON documents USING hnsw (embedding vector_cosine_ops)`,
-		`CREATE INDEX IF NOT EXISTS documents_source_idx
-			ON documents ((metadata->>'source'))`,
+	old := append(slices.Clone(dbtest.PreMigrationSchema),
 		`INSERT INTO documents (id, content, metadata, embedding)
-			VALUES ('sync.txt#0', 'kept', '{"source": "sync.txt"}', '[1,2,3]')`,
-	}
+			VALUES ('sync.txt#0', 'kept', '{"source": "sync.txt"}', '[1,2,3]')`)
 	for _, q := range old {
 		if _, err := conn.Exec(ctx, q); err != nil {
 			t.Fatal(err)
@@ -187,6 +175,79 @@ func TestMigrateAdoptsPreMigrationDatabase(t *testing.T) {
 	}
 	if got, want := appliedVersions(t, conn), embeddedVersions(t); !slices.Equal(got, want) {
 		t.Errorf("applied = %v, want %v", got, want)
+	}
+}
+
+// Upgrading gives every source already in documents a sources row, so
+// the next start re-embeds nothing. A source whose chunks disagree on
+// hash or scheme (rows written outside ReplaceSource) gets an empty hash,
+// so the next enqueue re-indexes it, as SourceVersions does today.
+func TestSourcesBackfillFromExistingChunks(t *testing.T) {
+	conn := connect(t, dbtest.Fresh(t))
+	ctx := context.Background()
+	chunk := func(id, meta, at string) string {
+		return `INSERT INTO documents (id, content, metadata, embedding, created_at)
+			VALUES ('` + id + `', 'c', '` + meta + `', '[1,2,3]', '` + at + `')`
+	}
+	setup := append(slices.Clone(dbtest.PreMigrationSchema),
+		chunk("sync.txt#0", `{"source":"sync.txt","embed_scheme":"s","content_sha256":"h1"}`, "2026-01-01T00:00:00Z"),
+		chunk("sync.txt#1", `{"source":"sync.txt","embed_scheme":"s","content_sha256":"h1"}`, "2026-01-02T00:00:00Z"),
+		chunk("mixed.txt#0", `{"source":"mixed.txt","embed_scheme":"s","content_sha256":"h1"}`, "2026-01-01T00:00:00Z"),
+		chunk("mixed.txt#1", `{"source":"mixed.txt","embed_scheme":"s","content_sha256":"h2"}`, "2026-01-01T00:00:00Z"),
+		chunk("schemes.txt#0", `{"source":"schemes.txt","embed_scheme":"s","content_sha256":"h1"}`, "2026-01-01T00:00:00Z"),
+		chunk("schemes.txt#1", `{"source":"schemes.txt","embed_scheme":"t","content_sha256":"h1"}`, "2026-01-01T00:00:00Z"),
+		chunk("orphan#0", `{}`, "2026-01-01T00:00:00Z"), // no source: no row
+	)
+	for _, q := range setup {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := Migrate(ctx, conn, Params{EmbeddingDim: 3}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := conn.Query(ctx, `
+		SELECT name, status, content_sha256, embed_scheme, chunks, indexed_at, raw_text
+		FROM sources ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type source struct {
+		name, status, hash, scheme string
+		chunks                     int
+		indexedAt                  time.Time
+		rawText                    string
+	}
+	got, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (source, error) {
+		var s source
+		err := r.Scan(&s.name, &s.status, &s.hash, &s.scheme, &s.chunks, &s.indexedAt, &s.rawText)
+		return s, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []source{
+		{"mixed.txt", "indexed", "", "", 2, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), ""},
+		{"schemes.txt", "indexed", "", "", 2, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), ""},
+		{"sync.txt", "indexed", "h1", "s", 2, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), ""},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("sources = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.name != w.name || g.status != w.status || g.hash != w.hash || g.scheme != w.scheme ||
+			g.chunks != w.chunks || !g.indexedAt.Equal(w.indexedAt) || g.rawText != w.rawText {
+			t.Errorf("sources[%d] = %+v, want %+v", i, g, w)
+		}
+	}
+	var jobs int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM index_jobs`).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 0 {
+		t.Errorf("index_jobs = %d rows after the upgrade, want 0", jobs)
 	}
 }
 

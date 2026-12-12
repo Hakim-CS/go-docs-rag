@@ -29,6 +29,16 @@ Changing the embedding model or dimension requires a fresh table: `docker compos
 
 The schema is versioned SQL in `db/migrations/`, embedded in the binary. At startup the app applies the files the database doesn't have yet, each in one transaction together with its row in `schema_migrations`, under a Postgres advisory lock, so replicas that start at the same time take turns. A database created before migrations existed is adopted in place: migration 1 only creates what is missing. If the database is at a newer version than the binary (after a rollback), the app refuses to start; run the newer release. Migrations only go forward: a mistake is fixed by a new migration.
 
+Tables:
+
+- `documents`: one row per chunk: text, JSONB metadata (`source`, `embed_scheme`, `content_sha256`, ...) and the embedding, with an HNSW index.
+- `sources`: one row per indexed document (a corpus file or an upload), by unique `name`. `raw_text` keeps the text, so a new embedding model can re-index it without the original file. `content_sha256` (hex SHA-256 of the text) is the version wanted; `embed_scheme`, `chunks` and `indexed_at` describe the stored chunks. `status` is `queued`, `indexed` or `failed`, with `last_error`.
+- `index_jobs`: the indexing queue. `status` is `queued`, `running`, `done`, `failed` or `superseded`, with `attempts`, `last_error`, `run_after` (retry backoff), `lease_until` and `worker_id`. A source has at most one queued job (a partial unique index); a running job may exist next to it.
+
+Enqueueing a text for a source does one of three things, in one transaction with the source row locked: nothing, if that text is already indexed with the current embedding scheme; return the job already queued or running for that text; or store the text and queue a job (a queued job is reused, because a job reads the newest text when it starts). Names are 1 to 512 bytes of UTF-8 without NUL; the text must be UTF-8 without NUL and not blank.
+
+Upgrading a database from before `sources` existed (migration 2) adds one `indexed` row per source already in `documents`, so nothing is re-embedded. The hash and scheme are copied only when all of a source's chunks agree on them; otherwise they stay empty and the next enqueue re-indexes that source. `raw_text` stays empty until the same text is enqueued again.
+
 ## Logs
 
 The app writes JSON to stderr, one record per line (stdout is left to the terminal chat). Levels:
