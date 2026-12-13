@@ -23,15 +23,12 @@ func (s *recordingStore) ReplaceSource(_ context.Context, _ string, docs []vecto
 func (s *recordingStore) Query(context.Context, []float32, int) ([]vector.Result, error) {
 	return nil, nil
 }
-func (s *recordingStore) SourceVersions(context.Context) (map[string]vector.SourceVersion, error) {
-	return nil, nil
-}
 func (s *recordingStore) Ping(context.Context) error { return nil }
 
 // go doc output is split per declaration, not into byte windows.
 func TestIndexSplitsGoDocOnDeclarations(t *testing.T) {
 	store := &recordingStore{}
-	n, err := ProcessContent(context.Background(), "demo.txt", []byte(sampleGoDoc), Options{}, fakeEmbedder{"m"}, store)
+	n, err := index(context.Background(), "demo.txt", sampleGoDoc, nil, Options{}, fakeEmbedder{"m"}, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +40,7 @@ func TestIndexSplitsGoDocOnDeclarations(t *testing.T) {
 // Every chunk records how it was embedded, so a mixed index is detectable.
 func TestIndexRecordsEmbedScheme(t *testing.T) {
 	store := &recordingStore{}
-	if _, err := ProcessContent(context.Background(), "a.txt", []byte("hello"), Options{}, fakeEmbedder{"m|d: "}, store); err != nil {
+	if _, err := index(context.Background(), "a.txt", "hello", nil, Options{}, fakeEmbedder{"m|d: "}, store); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.docs) != 1 || store.docs[0].Metadata["embed_scheme"] != "m|d: " {

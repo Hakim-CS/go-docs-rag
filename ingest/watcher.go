@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Hakim-CS/go-docs-rag/llm"
-	"github.com/Hakim-CS/go-docs-rag/vector"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -20,10 +18,11 @@ import (
 // copy produces into one ingest.
 const debounceDelay = 500 * time.Millisecond
 
-// Watch ingests existing files in opts.SourceDir, then every file
-// created or written there until ctx is cancelled. Successfully
-// ingested files are moved to opts.ProcessedDir.
-func Watch(ctx context.Context, opts Options, embedder llm.Embedder, store vector.Store, logger *slog.Logger) error {
+// Watch enqueues the files already in opts.SourceDir, then every file
+// created or written there until ctx is cancelled, under its base name.
+// A file the queue took is moved to opts.ProcessedDir; one it did not
+// (unsupported, unreadable, or a queue error) stays, so it is not lost.
+func Watch(ctx context.Context, opts Options, q Enqueuer, logger *slog.Logger) error {
 	if filepath.Clean(opts.SourceDir) == filepath.Clean(opts.ProcessedDir) {
 		return errors.New("source and processed directories must differ")
 	}
@@ -50,16 +49,26 @@ func Watch(ctx context.Context, opts Options, embedder llm.Embedder, store vecto
 	}
 
 	handle := func(path string) {
-		if _, err := ProcessFile(ctx, path, opts, embedder, store); err != nil {
-			logger.ErrorContext(ctx, "ingest failed", "file", filepath.Base(path), "err", err)
+		name := filepath.Base(path)
+		if !IsSupported(name) {
+			logger.ErrorContext(ctx, "ingest failed", "file", name, "err", fmt.Errorf("unsupported format: %s", filepath.Ext(name)))
 			return
 		}
-		dst := filepath.Join(opts.ProcessedDir, filepath.Base(path))
-		if err := os.Rename(path, dst); err != nil {
-			logger.ErrorContext(ctx, "move to processed failed", "file", filepath.Base(path), "err", err)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			logger.ErrorContext(ctx, "ingest failed", "file", name, "err", err)
 			return
 		}
-		logger.InfoContext(ctx, "ingested", "file", filepath.Base(path))
+		res, err := q.Enqueue(ctx, name, string(raw))
+		if err != nil {
+			logger.ErrorContext(ctx, "ingest failed", "file", name, "err", err)
+			return
+		}
+		if err := os.Rename(path, filepath.Join(opts.ProcessedDir, name)); err != nil {
+			logger.ErrorContext(ctx, "move to processed failed", "file", name, "err", err)
+			return
+		}
+		logger.InfoContext(ctx, "queued for indexing", "file", name, "job_id", res.JobID, "unchanged", res.Unchanged)
 	}
 
 	entries, err := os.ReadDir(opts.SourceDir)

@@ -310,6 +310,39 @@
     }
   });
 
+  function showAdded(notice, source, chunks) {
+    const n = chunks === undefined ? "" : ` · ${chunks} chunk${chunks === 1 ? "" : "s"}`;
+    notice.textContent = `✅ Added "${source}" to the collection${n}`;
+    notice.parentElement.querySelector("div").className =
+      "max-w-[90%] rounded-full px-4 py-1.5 text-xs italic ring-1 bg-emerald-50 text-emerald-700 ring-emerald-200";
+  }
+
+  // A 202 upload is indexed in the background (seconds to minutes on a
+  // CPU): poll its status until it is indexed or failed.
+  async function followUpload(notice, name, data) {
+    notice.textContent = `⏳ ${name} queued for indexing…`;
+    const deadline = Date.now() + 10 * 60 * 1000;
+    let st = { status: data.status };
+    while (st.status !== "indexed" && st.status !== "failed" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        const poll = await fetch(data.status_url);
+        if (poll.ok) st = await poll.json();
+      } catch {
+        // a network blip: try again on the next tick
+      }
+    }
+    if (st.status === "indexed") {
+      showAdded(notice, data.source, st.chunks);
+    } else if (st.status === "failed") {
+      notice.textContent = `❌ ${name}: indexing failed`;
+      notice.parentElement.querySelector("div").className =
+        "max-w-[90%] rounded-full px-4 py-1.5 text-xs italic ring-1 bg-rose-50 text-rose-700 ring-rose-200";
+    } else {
+      notice.textContent = `⏳ ${name} is still indexing; it becomes searchable when done`;
+    }
+  }
+
   fileInput?.addEventListener("change", async () => {
     const file = fileInput.files && fileInput.files[0];
     if (!file) return;
@@ -334,10 +367,11 @@
         return;
       }
       const data = await res.json();
-      notice.textContent =
-        `✅ Added "${data.source}" to the collection · ${data.chunks} chunk${data.chunks === 1 ? "" : "s"} · ${data.bytes} bytes`;
-      notice.parentElement.querySelector("div").className =
-        "max-w-[90%] rounded-full px-4 py-1.5 text-xs italic ring-1 bg-emerald-50 text-emerald-700 ring-emerald-200";
+      if (res.status === 202) {
+        followUpload(notice, file.name, data); // not awaited: the chat stays usable
+        return;
+      }
+      showAdded(notice, data.source, undefined);
     } catch (err) {
       notice.textContent = `❌ ${file.name}: ${err}`;
       notice.parentElement.querySelector("div").className =

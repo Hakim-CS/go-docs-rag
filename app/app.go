@@ -51,6 +51,7 @@ func Run(parent context.Context, cfg config.Config) error {
 	// An interface holding a nil *pgvector.Store would not be nil, so
 	// store is only set when there is a pool.
 	var store vector.Store
+	var sources web.SourceQueue // same reason as store
 	if pool != nil {
 		defer pool.Close()
 		pg := pgvector.New(pool)
@@ -65,6 +66,7 @@ func Run(parent context.Context, cfg config.Config) error {
 		// On shutdown they stop claiming; a job cut short is retried
 		// when its lease runs out.
 		queue := jobs.NewQueue(pool, embedder.Scheme())
+		sources = queue
 		for range cfg.IndexWorkers {
 			w := ingest.NewWorker(queue, embedder, logger)
 			wg.Go(func() { w.Run(ctx) })
@@ -73,7 +75,7 @@ func Run(parent context.Context, cfg config.Config) error {
 
 		wg.Go(func() {
 			opts := ingest.Options{SourceDir: cfg.IngestDir, ProcessedDir: cfg.ProcessedDir}
-			if err := ingest.Watch(ctx, opts, embedder, store, logger); err != nil && ctx.Err() == nil {
+			if err := ingest.Watch(ctx, opts, queue, logger); err != nil && ctx.Err() == nil {
 				logger.Error("watcher stopped", "err", err)
 			}
 		})
@@ -81,7 +83,7 @@ func Run(parent context.Context, cfg config.Config) error {
 
 		if cfg.SeedDir != "" {
 			wg.Go(func() {
-				if err := ingest.Seed(ctx, cfg.SeedDir, embedder, store, logger); err != nil && ctx.Err() == nil {
+				if err := ingest.Seed(ctx, cfg.SeedDir, queue, logger); err != nil && ctx.Err() == nil {
 					logger.Error("seeding stopped", "dir", cfg.SeedDir, "err", err)
 				}
 			})
@@ -112,6 +114,7 @@ func Run(parent context.Context, cfg config.Config) error {
 	srv, err := web.New(client, embedder, retriever, web.Options{
 		SystemPromptFile: cfg.SystemPromptFile,
 		Store:            store,
+		Queue:            sources,
 		ProcessedDir:     cfg.ProcessedDir,
 		ImagesDir:        cfg.ImageDir,
 		HTTPAddr:         cfg.HTTPAddr,

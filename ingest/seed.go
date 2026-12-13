@@ -10,28 +10,28 @@ import (
 	"time"
 
 	"github.com/Hakim-CS/go-docs-rag/jobs"
-	"github.com/Hakim-CS/go-docs-rag/llm"
-	"github.com/Hakim-CS/go-docs-rag/vector"
 )
 
-// Seed indexes every supported file directly in dir (not in subfolders)
-// and leaves the files in place, unlike Watch. A file is skipped when the
-// store already holds it with the same embedding scheme and content hash,
-// so a restart only embeds what changed. Sources are base names, as in
-// Watch and the eval. A file that fails is logged and skipped; Seed
-// returns an error only if it cannot list dir or read the store.
-func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.Store, logger *slog.Logger) error {
+// Enqueuer records a text as the wanted version of a source and queues
+// the work (jobs.Queue). It decides whether anything needs indexing.
+type Enqueuer interface {
+	Enqueue(ctx context.Context, name, text string) (jobs.Enqueued, error)
+}
+
+// Seed enqueues every supported file directly in dir (not in subfolders)
+// and leaves the files in place, unlike Watch. The queue skips a file
+// already indexed with the same text and embedding scheme, so a restart
+// queues only what changed. Sources are base names, as in Watch and the
+// eval. A file that fails is logged and skipped; Seed returns an error
+// only if it cannot list dir.
+func Seed(ctx context.Context, dir string, q Enqueuer, logger *slog.Logger) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read seed dir: %w", err)
 	}
-	have, err := store.SourceVersions(ctx)
-	if err != nil {
-		return fmt.Errorf("read indexed sources: %w", err)
-	}
 
 	start := time.Now()
-	var indexed, unchanged, failed int
+	var queued, unchanged, failed int
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || strings.HasPrefix(name, ".") || !IsSupported(name) {
@@ -46,19 +46,18 @@ func Seed(ctx context.Context, dir string, embedder llm.Embedder, store vector.S
 			failed++
 			continue
 		}
-		want := vector.SourceVersion{EmbedScheme: embedder.Scheme(), ContentSHA256: jobs.ContentHash(string(raw))}
-		if v, ok := have[name]; ok && v == want {
-			unchanged++
-			continue
-		}
-		if _, err := ProcessContent(ctx, name, raw, Options{}, embedder, store); err != nil {
+		res, err := q.Enqueue(ctx, name, string(raw))
+		switch {
+		case err != nil:
 			logger.ErrorContext(ctx, "seed file failed", "file", name, "err", err)
 			failed++
-			continue
+		case res.Unchanged:
+			unchanged++
+		default:
+			queued++
 		}
-		indexed++
 	}
-	logger.InfoContext(ctx, "seeded", "dir", dir, "indexed", indexed, "unchanged", unchanged, "failed", failed,
+	logger.InfoContext(ctx, "seeded", "dir", dir, "queued", queued, "unchanged", unchanged, "failed", failed,
 		"duration_ms", time.Since(start).Milliseconds())
 	return nil
 }

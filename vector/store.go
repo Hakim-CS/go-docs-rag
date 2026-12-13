@@ -24,14 +24,6 @@ type Result struct {
 	Score float32
 }
 
-// SourceVersion is how a source's chunks were made: the embedding scheme
-// and the SHA-256 of the indexed text (metadata embed_scheme and
-// content_sha256).
-type SourceVersion struct {
-	EmbedScheme   string
-	ContentSHA256 string
-}
-
 type Store interface {
 	// ReplaceSource atomically swaps every chunk whose "source"
 	// metadata equals source for docs. Readers see either the old
@@ -41,10 +33,6 @@ type Store interface {
 
 	// Query returns the topK documents nearest to embedding.
 	Query(ctx context.Context, embedding []float32, topK int) ([]Result, error)
-
-	// SourceVersions returns the version of every stored source. A source
-	// whose chunks disagree is left out, so callers index it again.
-	SourceVersions(ctx context.Context) (map[string]SourceVersion, error)
 
 	// Ping checks that the backend is reachable now (used by /readyz).
 	Ping(ctx context.Context) error

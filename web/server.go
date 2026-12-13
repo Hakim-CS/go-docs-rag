@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
+	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/rag"
 	"github.com/Hakim-CS/go-docs-rag/vector"
@@ -18,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,18 +38,49 @@ const maxUploadBytes = 10 << 20
 // readyTimeout bounds the store ping behind /readyz.
 const readyTimeout = 2 * time.Second
 
-type uploadResponse struct {
-	Source string `json:"source"`
-	Bytes  int    `json:"bytes"`
-	Chunks int    `json:"chunks"`
+// SourceQueue is the index queue as the server uses it (jobs.Queue):
+// uploads are enqueued, and the status route reads a source's state.
+type SourceQueue interface {
+	Enqueue(ctx context.Context, name, text string) (jobs.Enqueued, error)
+	Status(ctx context.Context, name string) (jobs.SourceStatus, error)
+}
+
+// uploadQueued answers a text upload: 202 with the job to follow, or 200
+// when the same text is already indexed.
+type uploadQueued struct {
+	Source    string `json:"source"`
+	JobID     int64  `json:"job_id,omitempty"`
+	Status    string `json:"status"`
+	StatusURL string `json:"status_url,omitempty"`
+}
+
+// sourceStatus is the body of GET /v1/sources/{name}. The stored error
+// is left out: it can name internal hosts, and the route is open.
+type sourceStatus struct {
+	Source    string     `json:"source"`
+	Status    string     `json:"status"`
+	Chunks    int        `json:"chunks"`
+	IndexedAt *time.Time `json:"indexed_at,omitempty"`
+	JobID     int64      `json:"job_id,omitempty"`
+	JobStatus string     `json:"job_status,omitempty"`
+	Attempts  int        `json:"attempts,omitempty"`
+}
+
+// statusURL is the status route of a source. The name is escaped, so
+// names with spaces, "%" or "?" survive the round trip.
+func statusURL(name string) string {
+	return (&url.URL{Path: "/v1/sources/" + name}).EscapedPath()
 }
 
 type Options struct {
 	SystemPromptFile string
 	Title            string
 	Store            vector.Store
-	ProcessedDir     string
-	ImagesDir        string
+	// Queue takes text uploads and reports source status; nil (no
+	// database) turns both off with a 503.
+	Queue        SourceQueue
+	ProcessedDir string
+	ImagesDir    string
 	// HTTPAddr is the listen address. Without an UploadAPIKey, uploads
 	// are only accepted when it is a loopback address.
 	HTTPAddr string
@@ -75,6 +108,7 @@ type Server struct {
 	embedder     llm.Embedder
 	retriever    *rag.Retriever
 	store        vector.Store
+	queue        SourceQueue
 	processedDir string
 	imagesDir    string
 	tpl          *template.Template
@@ -115,6 +149,7 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 		embedder:     embedder,
 		retriever:    retriever,
 		store:        opts.Store,
+		queue:        opts.Queue,
 		processedDir: opts.ProcessedDir,
 		imagesDir:    opts.ImagesDir,
 		tpl:          tpl,
@@ -140,6 +175,7 @@ func (s *Server) Routes() http.Handler {
 			r.Use(limitByClientIP(s.ratePerMin))
 		}
 		r.With(s.injectionDefense).Post("/api/chat/stream", s.handleChatStream)
+		r.Get("/v1/sources/*", s.handleSourceStatus)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireUploadAuth)
@@ -407,8 +443,8 @@ type chatRequest struct {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil {
-		http.Error(w, "ingest is not configured (no vector store)", http.StatusServiceUnavailable)
+	if s.queue == nil {
+		http.Error(w, "ingest is not configured (no database)", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -442,15 +478,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// an "upload/" source can never replace one, in the index or in the
 	// processed directory.
 	source := fmt.Sprintf("upload/%d-%s", time.Now().UnixNano(), safeFileName(name))
-	chunks, err := ingest.ProcessContent(r.Context(), source, content, ingest.Options{}, s.embedder, s.store)
+	res, err := s.queue.Enqueue(r.Context(), source, string(content))
+	if errors.Is(err, jobs.ErrInvalid) {
+		// The queue's own checks (blank text, bad UTF-8): safe to tell.
+		s.logger.WarnContext(r.Context(), "request rejected", "reason", "invalid upload", "err", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
-		s.serverError(w, r, fmt.Errorf("%s: %w", source, err), "ingest failed")
+		s.serverError(w, r, fmt.Errorf("%s: %w", source, err), "queueing the upload failed")
 		return
 	}
 
 	if s.processedDir != "" {
 		dest := filepath.Join(s.processedDir, filepath.FromSlash(source))
-		// The upload is indexed already; a failed copy only loses the
+		// The upload is queued already; a failed copy only loses the
 		// archive, so the request still succeeds.
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			s.logger.WarnContext(r.Context(), "archive upload failed", "err", err)
@@ -459,13 +501,40 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(uploadResponse{
-		Source: source,
-		Bytes:  len(content),
-		Chunks: chunks,
-	})
+	if res.Unchanged {
+		writeJSON(w, http.StatusOK, uploadQueued{Source: source, Status: "indexed"})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, uploadQueued{Source: source, JobID: res.JobID, Status: "queued", StatusURL: statusURL(source)})
+}
 
+// handleSourceStatus reports a source by name: the rest of the path, so
+// names with "/" work. r.URL.Path is already unescaped.
+func (s *Server) handleSourceStatus(w http.ResponseWriter, r *http.Request) {
+	if s.queue == nil {
+		http.Error(w, "sources are not configured (no database)", http.StatusServiceUnavailable)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/v1/sources/")
+	st, err := s.queue.Status(r.Context(), name)
+	if errors.Is(err, jobs.ErrNotFound) {
+		http.Error(w, "source not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.serverError(w, r, err, "reading the source status failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, sourceStatus{
+		Source: st.Name, Status: st.Status, Chunks: st.Chunks, IndexedAt: st.IndexedAt,
+		JobID: st.JobID, JobStatus: st.JobStatus, Attempts: st.Attempts,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {

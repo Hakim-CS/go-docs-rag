@@ -5,38 +5,35 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Hakim-CS/go-docs-rag/config"
+	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/vector"
 )
 
 // memStore is an in-memory vector.Store keyed by source.
 type memStore struct {
-	mu         sync.Mutex
-	sources    map[string][]vector.Document
-	replaceErr error
-	pingErr    error
-	pingCtx    context.Context
+	mu      sync.Mutex
+	sources map[string][]vector.Document
+	pingErr error
+	pingCtx context.Context
 }
 
 func newMemStore() *memStore { return &memStore{sources: map[string][]vector.Document{}} }
 
 func (m *memStore) ReplaceSource(_ context.Context, source string, docs []vector.Document) error {
-	if m.replaceErr != nil {
-		return m.replaceErr
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sources[source] = docs
@@ -44,10 +41,6 @@ func (m *memStore) ReplaceSource(_ context.Context, source string, docs []vector
 }
 
 func (m *memStore) Query(context.Context, []float32, int) ([]vector.Result, error) { return nil, nil }
-
-func (m *memStore) SourceVersions(context.Context) (map[string]vector.SourceVersion, error) {
-	return nil, nil
-}
 
 func (m *memStore) Ping(ctx context.Context) error {
 	m.pingCtx = ctx
@@ -65,6 +58,55 @@ func (fixedEmbedder) EmbedDocuments(_ context.Context, texts []string) ([][]floa
 }
 func (fixedEmbedder) EmbedQuery(context.Context, string) ([]float32, error) { return []float32{1}, nil }
 func (fixedEmbedder) Scheme() string                                        { return "test" }
+
+// fakeQueue records enqueued texts and answers Status from statuses.
+type fakeQueue struct {
+	mu        sync.Mutex
+	texts     map[string]string
+	unchanged bool  // Enqueue reports the text as already indexed
+	err       error // returned by Enqueue
+	statuses  map[string]jobs.SourceStatus
+}
+
+func newFakeQueue() *fakeQueue {
+	return &fakeQueue{texts: map[string]string{}, statuses: map[string]jobs.SourceStatus{}}
+}
+
+func (q *fakeQueue) Enqueue(_ context.Context, name, text string) (jobs.Enqueued, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.err != nil {
+		return jobs.Enqueued{}, q.err
+	}
+	q.texts[name] = text
+	if q.unchanged {
+		return jobs.Enqueued{SourceID: 1, Unchanged: true}, nil
+	}
+	return jobs.Enqueued{SourceID: 1, JobID: 42}, nil
+}
+
+func (q *fakeQueue) Status(_ context.Context, name string) (jobs.SourceStatus, error) {
+	st, ok := q.statuses[name]
+	if !ok {
+		return jobs.SourceStatus{}, jobs.ErrNotFound
+	}
+	return st, nil
+}
+
+// uploadServer is a server that accepts uploads (loopback, no key).
+func uploadServer(t *testing.T, q *fakeQueue, processed string) *Server {
+	t.Helper()
+	return newTestServer(t, "", Options{Store: newMemStore(), Queue: q, ProcessedDir: processed, HTTPAddr: "127.0.0.1:8080"})
+}
+
+func decode[T any](t *testing.T, w *httptest.ResponseRecorder) T {
+	t.Helper()
+	var v T
+	if err := json.NewDecoder(w.Body).Decode(&v); err != nil {
+		t.Fatalf("decode %q: %v", w.Body, err)
+	}
+	return v
+}
 
 // newTestServer builds a Server whose chat model lives at llmURL (an
 // unreachable address when empty).
@@ -242,43 +284,130 @@ func TestInjectionDefenseScansEveryTurnAndAllText(t *testing.T) {
 }
 
 func TestUploadDoesNotReplaceCorpusSource(t *testing.T) {
-	store := newMemStore()
-	corpusChunks := []vector.Document{{ID: "sync.txt#0", Content: "package sync"}}
-	store.sources["sync.txt"] = corpusChunks
 	processed := t.TempDir()
 	archived := filepath.Join(processed, "sync.txt")
 	if err := os.WriteFile(archived, []byte("package sync"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	s := newTestServer(t, "", Options{Store: store, ProcessedDir: processed, HTTPAddr: "127.0.0.1:8080"})
+	q := newFakeQueue()
 	w := httptest.NewRecorder()
-	s.Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "sync.txt", "uploaded text"))
-	if w.Code != http.StatusOK {
+	uploadServer(t, q, processed).Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "sync.txt", "uploaded text"))
+	if w.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, body = %q", w.Code, w.Body)
 	}
 
-	if got := store.sources["sync.txt"]; !slices.EqualFunc(got, corpusChunks, func(a, b vector.Document) bool {
-		return a.ID == b.ID && a.Content == b.Content
-	}) {
-		t.Fatalf("corpus sync.txt chunks changed: %+v", got)
+	resp := decode[uploadQueued](t, w)
+	if !strings.HasPrefix(resp.Source, "upload/") || !strings.HasSuffix(resp.Source, "-sync.txt") {
+		t.Fatalf("source = %q, want upload/<timestamp>-sync.txt", resp.Source)
+	}
+	if _, ok := q.texts["sync.txt"]; ok {
+		t.Fatal("the upload was enqueued as the corpus source sync.txt")
 	}
 	if got, _ := os.ReadFile(archived); string(got) != "package sync" {
 		t.Fatalf("archived corpus file overwritten: %q", got)
 	}
-
-	var resp uploadResponse
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(resp.Source, "upload/") || !strings.HasSuffix(resp.Source, "-sync.txt") {
-		t.Fatalf("source = %q, want upload/<timestamp>-sync.txt", resp.Source)
-	}
-	if _, ok := store.sources[resp.Source]; !ok {
-		t.Fatalf("no chunks stored under %q", resp.Source)
-	}
 	if got, err := os.ReadFile(filepath.Join(processed, filepath.FromSlash(resp.Source))); err != nil || string(got) != "uploaded text" {
 		t.Fatalf("archived upload = %q, %v", got, err)
+	}
+}
+
+// Indexing takes seconds to minutes on a CPU, so the upload only queues
+// the text and says where to follow it.
+func TestUploadQueuesAndReturns202(t *testing.T) {
+	q := newFakeQueue()
+	w := httptest.NewRecorder()
+	uploadServer(t, q, "").Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "notes.md", "# my notes"))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, body = %q", w.Code, w.Body)
+	}
+	resp := decode[uploadQueued](t, w)
+	if resp.Status != "queued" || resp.JobID != 42 || q.texts[resp.Source] != "# my notes" {
+		t.Fatalf("response = %+v, enqueued = %v", resp, q.texts)
+	}
+	if want := "/v1/sources/" + resp.Source; resp.StatusURL != want {
+		t.Fatalf("status_url = %q, want %q", resp.StatusURL, want)
+	}
+}
+
+func TestUploadOfUnchangedTextReturns200(t *testing.T) {
+	q := newFakeQueue()
+	q.unchanged = true
+	w := httptest.NewRecorder()
+	uploadServer(t, q, "").Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "notes.md", "# my notes"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", w.Code, w.Body)
+	}
+	if resp := decode[uploadQueued](t, w); resp.Status != "indexed" || resp.JobID != 0 {
+		t.Fatalf("response = %+v, want indexed without a job", resp)
+	}
+}
+
+// The queue's own input errors (blank text, bad UTF-8) are the client's
+// fault, so they are a 400 with the reason.
+func TestUploadOfInvalidTextIs400(t *testing.T) {
+	q := newFakeQueue()
+	q.err = fmt.Errorf("%w: text is empty", jobs.ErrInvalid)
+	w := httptest.NewRecorder()
+	uploadServer(t, q, "").Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "notes.md", "   "))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "text is empty") {
+		t.Fatalf("status = %d, body = %q; want 400 with the reason", w.Code, w.Body)
+	}
+}
+
+func TestUploadWithoutDatabaseIs503(t *testing.T) {
+	s := newTestServer(t, "", Options{HTTPAddr: "127.0.0.1:8080"})
+	w := httptest.NewRecorder()
+	s.Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "notes.md", "# my notes"))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+}
+
+func getStatus(t *testing.T, s *Server, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+	return w
+}
+
+// The rest of the path is the name, so names with "/", spaces or "%"
+// work, through the URL the upload returned.
+func TestSourceStatusRouteHandlesSlashesAndSpaces(t *testing.T) {
+	q := newFakeQueue()
+	indexed := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	for _, name := range []string{"upload/1-my notes.md", "sync.txt", "a/b%20c?.md"} {
+		q.statuses[name] = jobs.SourceStatus{Name: name, Status: "indexed", Chunks: 3, IndexedAt: &indexed,
+			JobID: 7, JobStatus: "done", Attempts: 1}
+	}
+	s := uploadServer(t, q, "")
+	for name := range q.statuses {
+		w := getStatus(t, s, statusURL(name))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%q via %s: status = %d, body = %q", name, statusURL(name), w.Code, w.Body)
+		}
+		got := decode[sourceStatus](t, w)
+		if got.Source != name || got.Status != "indexed" || got.Chunks != 3 || got.JobID != 7 || got.Attempts != 1 ||
+			got.IndexedAt == nil || !got.IndexedAt.Equal(indexed) {
+			t.Fatalf("%q: %+v", name, got)
+		}
+	}
+}
+
+func TestSourceStatusUnknownIs404(t *testing.T) {
+	if w := getStatus(t, uploadServer(t, newFakeQueue(), ""), "/v1/sources/nope.txt"); w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+}
+
+// The stored error can name internal hosts (an embedding endpoint's
+// address); the open status route says only that indexing failed.
+func TestSourceStatusHidesStoredError(t *testing.T) {
+	q := newFakeQueue()
+	q.statuses["a.txt"] = jobs.SourceStatus{Name: "a.txt", Status: "failed",
+		LastError: "embed: Post http://10.0.0.5:11434/v1/embeddings: connection refused"}
+	w := getStatus(t, uploadServer(t, q, ""), "/v1/sources/a.txt")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"failed"`) || strings.Contains(w.Body.String(), "10.0.0.5") {
+		t.Fatalf("status = %d, body = %q; want failed without the stored error", w.Code, w.Body)
 	}
 }
 
@@ -287,18 +416,18 @@ func TestUploadRequiresKeyOrLoopbackBind(t *testing.T) {
 		name, key, addr, auth string
 		want                  int
 	}{
-		{"key, correct bearer", "s3cret", "0.0.0.0:8080", "Bearer s3cret", http.StatusOK},
+		{"key, correct bearer", "s3cret", "0.0.0.0:8080", "Bearer s3cret", http.StatusAccepted},
 		{"key, wrong bearer", "s3cret", "0.0.0.0:8080", "Bearer nope", http.StatusUnauthorized},
 		{"key, bare key", "s3cret", "0.0.0.0:8080", "s3cret", http.StatusUnauthorized},
 		{"key, no header", "s3cret", "127.0.0.1:8080", "", http.StatusUnauthorized},
-		{"no key, 127.0.0.1", "", "127.0.0.1:8080", "", http.StatusOK},
-		{"no key, localhost", "", "localhost:8080", "", http.StatusOK},
+		{"no key, 127.0.0.1", "", "127.0.0.1:8080", "", http.StatusAccepted},
+		{"no key, localhost", "", "localhost:8080", "", http.StatusAccepted},
 		{"no key, all interfaces", "", ":8080", "", http.StatusServiceUnavailable},
 		{"no key, public address", "", "0.0.0.0:8080", "", http.StatusServiceUnavailable},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := newTestServer(t, "", Options{Store: newMemStore(), HTTPAddr: c.addr, UploadAPIKey: c.key})
+			s := newTestServer(t, "", Options{Store: newMemStore(), Queue: newFakeQueue(), HTTPAddr: c.addr, UploadAPIKey: c.key})
 			r := multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
 			if c.auth != "" {
 				r.Header.Set("Authorization", c.auth)
@@ -343,11 +472,10 @@ func TestInternalErrorsAreNotSentToClients(t *testing.T) {
 	})
 
 	t.Run("upload", func(t *testing.T) {
-		store := newMemStore()
-		store.replaceErr = errors.New(secret)
-		s := newTestServer(t, "", Options{Store: store, HTTPAddr: "127.0.0.1:8080"})
+		q := newFakeQueue()
+		q.err = errors.New(secret)
 		w := httptest.NewRecorder()
-		s.Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes"))
+		uploadServer(t, q, "").Routes().ServeHTTP(w, multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes"))
 		if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "10.0.0.5") {
 			t.Fatalf("status = %d, body = %q; want 500 with a generic message", w.Code, w.Body)
 		}
@@ -407,6 +535,13 @@ func TestRateLimitPerClientIP(t *testing.T) {
 	}
 	if got := send("/api/upload", "192.0.2.1"); got != http.StatusTooManyRequests {
 		t.Fatalf("upload after the limit: status = %d, want 429", got)
+	}
+	status := httptest.NewRequest(http.MethodGet, "/v1/sources/a.txt", nil)
+	status.RemoteAddr = "192.0.2.1:1234"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, status)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status route after the limit: status = %d, want 429", w.Code)
 	}
 	if got := send("/api/chat/stream", "192.0.2.2"); got == http.StatusTooManyRequests {
 		t.Fatal("another client was limited too")

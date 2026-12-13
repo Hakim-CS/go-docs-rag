@@ -12,8 +12,8 @@
 | `DATABASE_URL`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | App database; the compose file reads the password and publishes Postgres on `127.0.0.1:${POSTGRES_PORT:-5432}`. Change the port (and `DATABASE_URL`) if a local Postgres already uses 5432. |
 | `EVAL_DATABASE_URL` | Eval database (truncated on every run). |
 | `SYSTEM_PROMPT_FILE` | System prompt, default `prompts/system-custom.md`. |
-| `INGEST_DIR`, `PROCESSED_DIR`, `IMAGES_DIR` | Watched folder, archive folder, uploaded images. |
-| `SEED_DIR` | Folder indexed at startup, for example `./corpus`. Its files are not moved. A file is skipped when the index already holds it with the same embedding scheme and the same content (SHA-256), so a restart only embeds what changed. Subfolders are ignored. Must differ from `INGEST_DIR`. Default empty (off). |
+| `INGEST_DIR`, `PROCESSED_DIR`, `IMAGES_DIR` | Watched folder, archive folder, uploaded images. A text file dropped in `INGEST_DIR` is queued for indexing, then moved to `PROCESSED_DIR`; a file the queue did not take (unsupported, unreadable, or a database error) stays where it is. |
+| `SEED_DIR` | Folder queued for indexing at startup, for example `./corpus`. Its files are not moved. The queue skips a file already indexed with the same embedding scheme and the same content (SHA-256), so a restart only embeds what changed; the startup line `seeded` counts `queued`, `unchanged` and `failed` files. Subfolders are ignored. Must differ from `INGEST_DIR`. Default empty (off). |
 | `HTTP_ADDR` | Web server address (default `127.0.0.1:8080`). |
 | `RAG_MODE` | `repl` (default): terminal chat plus the web server and watcher. `serve`: only the web server and watcher, until SIGINT or SIGTERM; the process exits with an error if the server cannot listen. The `-serve` flag does the same. |
 | `VISION_MODEL` | Optional model for `/api/caption`. |
@@ -71,17 +71,20 @@ With `METRICS_ADDR` set, the app serves Prometheus metrics at `/metrics` on that
 | --- | --- | --- |
 | `GET` | `/chat` | Browser chat UI. |
 | `POST` | `/api/chat/stream` | `{"messages":[...]}` → SSE `delta` / `done` / `error` events. Only `user`/`assistant` roles are accepted. Requires `Content-Type: application/json` (415 otherwise) and a body of at most 1 MB (413). |
-| `POST` | `/api/upload` | Ingest a `.txt` / `.md` file. It is stored as source `upload/<timestamp>-<name>`, so it never replaces a corpus document. |
+| `POST` | `/api/upload` | Queue a `.txt` / `.md` file for indexing. It is stored as source `upload/<timestamp>-<name>`, so it never replaces a corpus document. Answers `202 {"source", "job_id", "status": "queued", "status_url"}`; follow `status_url` until `status` is `indexed` (or `failed`). Text that is blank or not UTF-8 gets 400; no database, 503. |
+| `GET` | `/v1/sources/{name}` | A source's indexing state: `{"source", "status", "chunks", "indexed_at", "job_id", "job_status", "attempts"}`, or 404. `status` is `queued`, `indexed` or `failed`; the stored error stays in the server (it can name internal hosts). The name is the rest of the path, so `upload/...` names work; escape spaces and `%`. |
 | `POST` | `/api/upload/image` | Ingest an image by its description. |
 | `POST` | `/api/caption` | Caption an image (when `VISION_MODEL` is set). |
 | `GET` | `/images/{file}` | Uploaded images (no directory listing). |
 | `GET` | `/healthz` | Liveness: the process is up. |
 | `GET` | `/readyz` | Readiness: 200 when the vector store answers a ping within 2 s, 503 otherwise. |
 
-Every response carries an `X-Request-Id` header (see [Logs](#logs)). The upload and caption routes need the key described under `UPLOAD_API_KEY`. The chat and upload routes are rate-limited per client IP. Error responses carry a generic message; the details go to the server log.
+Every response carries an `X-Request-Id` header (see [Logs](#logs)). The upload and caption routes need the key described under `UPLOAD_API_KEY`. The chat, upload and source status routes are rate-limited per client IP. Error responses carry a generic message; the details go to the server log.
 
 ```sh
 curl -H "Authorization: Bearer $UPLOAD_API_KEY" -F file=@notes.md http://127.0.0.1:8080/api/upload
+# {"source":"upload/1765620000000000000-notes.md","job_id":3,"status":"queued","status_url":"/v1/sources/upload/1765620000000000000-notes.md"}
+curl http://127.0.0.1:8080/v1/sources/upload/1765620000000000000-notes.md
 ```
 
 ## Tests

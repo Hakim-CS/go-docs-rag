@@ -1,6 +1,7 @@
 // Package ingest turns documents into embedded chunks in a
 // vector.Store: read → chunk → embed → atomically replace the source's
-// previous chunks. Watch runs it continuously over a directory.
+// previous chunks. Seed, Watch and uploads hand texts to the index queue;
+// Worker runs the queued jobs.
 package ingest
 
 import (
@@ -37,7 +38,10 @@ type Options struct {
 	ChunkOverlap int
 }
 
-// ProcessFile reads path and ingests it under its basename.
+// ProcessFile reads path and indexes it under its base name, at once and
+// without the queue. The eval uses it to build its own index; the app
+// enqueues instead (Seed, Watch, upload), and its workers call prepare,
+// the same chunk and embed step.
 func ProcessFile(ctx context.Context, path string, opts Options, embedder llm.Embedder, store vector.Store) (int, error) {
 	if !IsSupported(path) {
 		return 0, fmt.Errorf("unsupported format: %s", filepath.Ext(path))
@@ -46,18 +50,7 @@ func ProcessFile(ctx context.Context, path string, opts Options, embedder llm.Em
 	if err != nil {
 		return 0, fmt.Errorf("read: %w", err)
 	}
-	return ProcessContent(ctx, filepath.Base(path), raw, opts, embedder, store)
-}
-
-// ProcessContent ingests an in-memory document under source, used as
-// given, and returns the number of chunks stored. Re-ingesting the same
-// source replaces its previous chunks atomically. Watched files use their
-// base name; web uploads use an "upload/" prefix so they can't replace one.
-func ProcessContent(ctx context.Context, source string, content []byte, opts Options, embedder llm.Embedder, store vector.Store) (int, error) {
-	if !IsSupported(source) {
-		return 0, fmt.Errorf("unsupported format: %s", filepath.Ext(source))
-	}
-	return index(ctx, source, string(content), nil, opts, embedder, store)
+	return index(ctx, filepath.Base(path), string(raw), nil, opts, embedder, store)
 }
 
 // index is the shared chunk → embed → replace pipeline for text and
