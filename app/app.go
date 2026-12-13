@@ -10,6 +10,7 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/config"
 	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
+	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/rag"
 	"github.com/Hakim-CS/go-docs-rag/vector"
@@ -59,6 +60,16 @@ func Run(parent context.Context, cfg config.Config) error {
 		if err := pg.CheckScheme(ctx, embedder.Scheme()); err != nil {
 			logger.Warn("embedding scheme mismatch", "err", err)
 		}
+
+		// Workers run every index job, whichever way its text came in.
+		// On shutdown they stop claiming; a job cut short is retried
+		// when its lease runs out.
+		queue := jobs.NewQueue(pool, embedder.Scheme())
+		for range cfg.IndexWorkers {
+			w := ingest.NewWorker(queue, embedder, logger)
+			wg.Go(func() { w.Run(ctx) })
+		}
+		logger.Info("index workers started", "workers", cfg.IndexWorkers)
 
 		wg.Go(func() {
 			opts := ingest.Options{SourceDir: cfg.IngestDir, ProcessedDir: cfg.ProcessedDir}

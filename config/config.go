@@ -85,6 +85,11 @@ type Config struct {
 	// own listener, so the public port never shows them. Empty turns
 	// metrics off.
 	MetricsAddr string
+
+	// IndexWorkers is how many index jobs this process runs at once (each
+	// worker embeds one source at a time). Embedding is the bottleneck,
+	// so the default is 1; 0 runs no workers in this process.
+	IndexWorkers int
 }
 
 // Run modes for cmd/rag, set by RAG_MODE or the -serve flag.
@@ -135,6 +140,8 @@ func (c Config) Validate() error {
 		return errors.New("CHAT_TIMEOUT must be a positive duration, e.g. 120s")
 	case c.RateLimitPerMin <= 0:
 		return errors.New("RATE_LIMIT_PER_MIN must be greater than zero")
+	case c.IndexWorkers < 0:
+		return errors.New("INDEX_WORKERS must be 0 or more")
 	case c.Mode != ModeREPL && c.Mode != ModeServe:
 		return errors.New(`RAG_MODE must be "repl" or "serve"`)
 	}
@@ -190,6 +197,7 @@ func Load() Config {
 		Mode:                    envOr("RAG_MODE", ModeREPL),
 		LogLevel:                envOr("LOG_LEVEL", "info"),
 		MetricsAddr:             os.Getenv("METRICS_ADDR"),
+		IndexWorkers:            atoiOr(os.Getenv("INDEX_WORKERS"), 1),
 	}
 
 	// Reuse the chat endpoint for embeddings unless one is set. The chat

@@ -170,3 +170,27 @@ func TestValidateRejectsMetricsAddrEqualToHTTPAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadReadsIndexWorkers(t *testing.T) {
+	t.Setenv("INDEX_WORKERS", "")
+	if c := Load(); c.IndexWorkers != 1 {
+		t.Fatalf("default IndexWorkers = %d, want 1", c.IndexWorkers)
+	}
+	t.Setenv("INDEX_WORKERS", "0")
+	if c := Load(); c.IndexWorkers != 0 {
+		t.Fatalf("INDEX_WORKERS=0 gives %d, want 0 (no workers in this process)", c.IndexWorkers)
+	}
+	t.Setenv("INDEX_WORKERS", "3")
+	if c := Load(); c.IndexWorkers != 3 {
+		t.Fatalf("IndexWorkers = %d, want 3", c.IndexWorkers)
+	}
+}
+
+func TestValidateRejectsNegativeIndexWorkers(t *testing.T) {
+	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
+		Mode: ModeREPL, LogLevel: "info", IndexWorkers: -1}
+	if err := c.Validate(); err == nil {
+		t.Fatal("INDEX_WORKERS = -1 accepted")
+	}
+}

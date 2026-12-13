@@ -63,8 +63,25 @@ func ProcessContent(ctx context.Context, source string, content []byte, opts Opt
 // index is the shared chunk → embed → replace pipeline for text and
 // image descriptions. extra is merged into every chunk's metadata.
 func index(ctx context.Context, source, text string, extra map[string]string, opts Options, embedder llm.Embedder, store vector.Store) (int, error) {
-	if embedder == nil || store == nil {
+	if store == nil {
 		return 0, errors.New("embedder and vector store are required")
+	}
+	docs, err := prepare(ctx, source, text, extra, opts, embedder)
+	if err != nil {
+		return 0, err
+	}
+	if err := store.ReplaceSource(ctx, source, docs); err != nil {
+		return 0, err
+	}
+	return len(docs), nil
+}
+
+// prepare chunks and embeds text into the documents of source. It is the
+// one chunk → embed path: the eval (through index) and the queue's
+// workers both use it, so the eval measures what the workers store.
+func prepare(ctx context.Context, source, text string, extra map[string]string, opts Options, embedder llm.Embedder) ([]vector.Document, error) {
+	if embedder == nil {
+		return nil, errors.New("embedder and vector store are required")
 	}
 
 	size, overlap := opts.ChunkSize, opts.ChunkOverlap
@@ -81,15 +98,15 @@ func index(ctx context.Context, source, text string, extra map[string]string, op
 	}
 	chunks := split(text, size, overlap)
 	if len(chunks) == 0 {
-		return 0, errors.New("document is empty")
+		return nil, errors.New("document is empty")
 	}
 
 	vectors, err := embedder.EmbedDocuments(ctx, chunks)
 	if err != nil {
-		return 0, fmt.Errorf("embed: %w", err)
+		return nil, fmt.Errorf("embed: %w", err)
 	}
 	if len(vectors) != len(chunks) {
-		return 0, fmt.Errorf("embed: got %d vectors for %d chunks", len(vectors), len(chunks))
+		return nil, fmt.Errorf("embed: got %d vectors for %d chunks", len(vectors), len(chunks))
 	}
 
 	ingestedAt := time.Now().UTC().Format(time.RFC3339)
@@ -112,11 +129,7 @@ func index(ctx context.Context, source, text string, extra map[string]string, op
 			Embedding: vectors[i],
 		}
 	}
-
-	if err := store.ReplaceSource(ctx, source, docs); err != nil {
-		return 0, err
-	}
-	return len(chunks), nil
+	return docs, nil
 }
 
 // IsSupported reports whether name is a text format ingest can read.

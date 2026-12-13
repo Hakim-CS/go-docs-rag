@@ -22,6 +22,7 @@
 | `RATE_LIMIT_PER_MIN` | Requests per minute per client IP, counted across the chat and upload routes together (default 30; 429 when exceeded). The key is the TCP peer address, so behind a reverse proxy all clients share one budget. |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
 | `METRICS_ADDR` | Address of a second listener that serves only `/metrics` (Prometheus format), for example `127.0.0.1:9090`. Must use another port than `HTTP_ADDR`. Default empty (off). The compose file sets `0.0.0.0:9090` without publishing it. See [Metrics](#metrics). |
+| `INDEX_WORKERS` | Index jobs this process runs at once (default 1). Each worker chunks and embeds one source at a time; with a CPU embedding model more workers mostly compete for the same cores. `0` runs no workers in this process. See [Database](#database). |
 
 Changing the embedding model or dimension requires a fresh table: `docker compose down -v` (this deletes the local database volume) and re-ingest. Changing the document prefix only needs a re-ingest; the app logs a warning at startup when stored chunks were embedded differently.
 
@@ -39,13 +40,15 @@ Enqueueing a text for a source does one of three things, in one transaction with
 
 Upgrading a database from before `sources` existed (migration 2) adds one `indexed` row per source already in `documents`, so nothing is re-embedded. The hash and scheme are copied only when all of a source's chunks agree on them; otherwise they stay empty and the next enqueue re-indexes that source. `raw_text` stays empty until the same text is enqueued again.
 
+Workers (`INDEX_WORKERS` per process) run the jobs. A worker claims the oldest runnable job with `FOR UPDATE SKIP LOCKED`, so two workers never take the same one, and holds it with a 60 s lease that it extends every 20 s while it chunks and embeds (outside any transaction). It then writes the chunks and marks the source `indexed` in one transaction with the source row locked, but only if the job is still its own and the source still wants the text it embedded; otherwise a newer text was enqueued, the job becomes `superseded`, and the newer text's job does the work. A failed job is queued again after 10 s, 20 s, 40 s and so on (at most 10 min); after 5 attempts the job and its source are `failed` with the last error (the source stays `queued` if a newer text is waiting). A job whose worker crashed comes back when its lease runs out, and that counts as an attempt, so a text that crashes every worker stops after 5. On shutdown a worker stops claiming and cancels the embedding in progress: that job is not failed, and is retried when its lease runs out (so up to 60 s after the next start). An embedding that already finished is still written.
+
 ## Logs
 
 The app writes JSON to stderr, one record per line (stdout is left to the terminal chat). Levels:
 
 - `error`: the server or a dependency failed (database, embedding or chat endpoint, a panic).
 - `warn`: a request was refused for a reason worth a look (the injection filter, an unreadable body), or something degraded (a mismatched embedding scheme).
-- `info`: normal work: one access line per request, startup, indexing.
+- `info`: normal work: one access line per request, startup, indexing (one line per index job, with `job_id`, `source`, `attempt`, `chunks`, `duration_ms` and `result`; never the text).
 - `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds.
 
 Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`. It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
