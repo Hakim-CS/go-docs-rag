@@ -93,7 +93,9 @@ docker compose up        # or `make up` to run it in the background
 
 Then open <http://localhost:8080/chat>.
 
-The first start downloads the Ollama image and two models (gemma3 3.4 GB, nomic-embed-text 274 MB), then indexes `corpus/`. Wait for the JSON log record with `"msg":"seeded"` and `"indexed":25` (`docker compose logs app | grep seeded`): until then, answers miss some sources. On a 20-core CPU, indexing took 5 minutes and the first answer 45 seconds. Later starts took 7 seconds, because the models stay in a volume and unchanged files are skipped.
+The first start downloads the Ollama image and two models (gemma3 3.4 GB, nomic-embed-text 274 MB), then indexes `corpus/`. The seed queues the 25 files at once (`"msg":"seeded"`, `"queued":25`) and a background worker indexes them one by one: wait until `docker compose logs app | grep -c '"index job done"'` says 25. Until then, answers miss some sources. On a 20-core CPU, indexing took 5 minutes and the first answer 45 seconds. Later starts took 7 seconds, because the models stay in a volume and unchanged files are skipped.
+
+To index with more processes, run the API with `INDEX_WORKERS=0` and the same image with `-worker` as extra replicas ([how](docs/reference.md#scaling-indexing)).
 
 - If a local Postgres already uses port 5432, set `POSTGRES_PORT` in `.env`.
 - The page shows no upload buttons in Docker: uploads need `UPLOAD_API_KEY` and `curl` ([reference](docs/reference.md)).

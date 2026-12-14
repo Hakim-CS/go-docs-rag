@@ -26,7 +26,7 @@ func TestQueuedTextBecomesSearchable(t *testing.T) {
 	if _, err := q.Enqueue(ctx, "a.txt", "hello world"); err != nil {
 		t.Fatal(err)
 	}
-	w := NewWorker(q, quickEmbed, slog.New(slog.DiscardHandler))
+	w := NewWorker(q, quickEmbed, slog.New(slog.DiscardHandler), nil)
 	w.idlePoll = 10 * time.Millisecond
 	start(t, w)
 

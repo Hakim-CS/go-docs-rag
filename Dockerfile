@@ -23,4 +23,8 @@ ENV HTTP_ADDR=0.0.0.0:8080 \
     SYSTEM_PROMPT_FILE=/app/prompts/system-custom.md
 EXPOSE 8080
 USER nonroot:nonroot
-ENTRYPOINT ["/app/rag", "-serve"]
+# The role is the command, so one image runs both:
+#   docker run IMAGE           → -serve (API, watcher, seed, workers)
+#   docker run IMAGE -worker   → index workers and metrics only
+ENTRYPOINT ["/app/rag"]
+CMD ["-serve"]

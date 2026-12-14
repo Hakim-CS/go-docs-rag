@@ -73,8 +73,9 @@ type Config struct {
 	// shared by the chat and upload routes.
 	RateLimitPerMin int
 
-	// Mode is ModeREPL (terminal chat in the foreground) or ModeServe
-	// (web server and watcher only, for containers without a TTY).
+	// Mode is ModeREPL (terminal chat in the foreground), ModeServe (web
+	// server and watcher only, for containers without a TTY) or
+	// ModeWorker (index workers and metrics only).
 	Mode string
 
 	// LogLevel is debug, info, warn or error (any case). Query text is
@@ -88,14 +89,16 @@ type Config struct {
 
 	// IndexWorkers is how many index jobs this process runs at once (each
 	// worker embeds one source at a time). Embedding is the bottleneck,
-	// so the default is 1; 0 runs no workers in this process.
+	// so the default is 1; 0 runs no workers in this process (the API
+	// process, when worker replicas do the indexing).
 	IndexWorkers int
 }
 
-// Run modes for cmd/rag, set by RAG_MODE or the -serve flag.
+// Run modes for cmd/rag, set by RAG_MODE or the -serve and -worker flags.
 const (
-	ModeREPL  = "repl"
-	ModeServe = "serve"
+	ModeREPL   = "repl"
+	ModeServe  = "serve"
+	ModeWorker = "worker"
 )
 
 // logLevels maps the accepted LOG_LEVEL values to slog levels.
@@ -142,8 +145,12 @@ func (c Config) Validate() error {
 		return errors.New("RATE_LIMIT_PER_MIN must be greater than zero")
 	case c.IndexWorkers < 0:
 		return errors.New("INDEX_WORKERS must be 0 or more")
-	case c.Mode != ModeREPL && c.Mode != ModeServe:
-		return errors.New(`RAG_MODE must be "repl" or "serve"`)
+	case c.Mode != ModeREPL && c.Mode != ModeServe && c.Mode != ModeWorker:
+		return errors.New(`RAG_MODE must be "repl", "serve" or "worker"`)
+	case c.Mode == ModeWorker && c.DatabaseURL == "":
+		return errors.New("worker mode needs DATABASE_URL: the index queue is in the database")
+	case c.Mode == ModeWorker && c.IndexWorkers < 1:
+		return errors.New("worker mode needs INDEX_WORKERS of 1 or more")
 	}
 	if _, ok := logLevels[strings.ToLower(c.LogLevel)]; !ok {
 		return errors.New("LOG_LEVEL must be debug, info, warn or error")

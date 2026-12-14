@@ -62,6 +62,10 @@ func RunMetrics(ctx context.Context, addr string, g prometheus.Gatherer, logger 
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(g, promhttp.HandlerOpts{
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
+		// A collector that fails (the queue count while the database is
+		// down) drops only its own series. The default, HTTP 500, would
+		// hide the pool and HTTP metrics that show the outage.
+		ErrorHandling: promhttp.ContinueOnError,
 	}))
 	return serve(ctx, newHTTPServer(addr, mux, logger))
 }

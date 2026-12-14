@@ -194,3 +194,45 @@ func TestValidateRejectsNegativeIndexWorkers(t *testing.T) {
 		t.Fatal("INDEX_WORKERS = -1 accepted")
 	}
 }
+
+func TestLoadReadsWorkerMode(t *testing.T) {
+	t.Setenv("RAG_MODE", "worker")
+	t.Setenv("DATABASE_URL", "postgres://rag@db/rag")
+	t.Setenv("INDEX_WORKERS", "2")
+	c := Load()
+	if c.Mode != ModeWorker {
+		t.Fatalf("Mode = %q, want %q", c.Mode, ModeWorker)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("worker mode with a database and workers: %v", err)
+	}
+}
+
+// workerConfig is a valid worker-mode config.
+func workerConfig() Config {
+	return Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
+		LogLevel: "info", Mode: ModeWorker, DatabaseURL: "postgres://rag@db/rag", IndexWorkers: 1}
+}
+
+// A worker with no database has no queue: it would run and do nothing.
+func TestValidateRejectsWorkerModeWithoutDatabase(t *testing.T) {
+	c := workerConfig()
+	c.DatabaseURL = ""
+	if err := c.Validate(); err == nil {
+		t.Fatal("worker mode without DATABASE_URL accepted")
+	}
+}
+
+// INDEX_WORKERS=0 is how the API process hands indexing to worker
+// replicas; in a worker replica it would leave nothing running.
+func TestValidateRejectsWorkerModeWithoutWorkers(t *testing.T) {
+	c := workerConfig()
+	c.IndexWorkers = 0
+	if err := c.Validate(); err == nil {
+		t.Fatal("worker mode with INDEX_WORKERS=0 accepted")
+	}
+	if err := workerConfig().Validate(); err != nil {
+		t.Fatalf("valid worker config rejected: %v", err)
+	}
+}

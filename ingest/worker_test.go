@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/vector"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // fakeQueue hands out its jobs one by one and records what the worker
@@ -26,7 +28,8 @@ type fakeQueue struct {
 	completed      map[int64][]vector.Document
 	completeCtxErr error
 	failed         map[int64]error
-	written        bool // what Complete reports
+	written        bool           // what Complete reports
+	superseded     map[int64]bool // jobs Complete reports as not written
 }
 
 func newFakeQueue(js ...*jobs.Job) *fakeQueue {
@@ -68,7 +71,7 @@ func (q *fakeQueue) Complete(ctx context.Context, j *jobs.Job, docs []vector.Doc
 	defer q.mu.Unlock()
 	q.completed[j.ID] = docs
 	q.completeCtxErr = ctx.Err()
-	return q.written, nil
+	return q.written && !q.superseded[j.ID], nil
 }
 
 func (q *fakeQueue) Fail(_ context.Context, j *jobs.Job, cause error) error {
@@ -116,7 +119,7 @@ func newTestWorker(q JobQueue, e embedFunc, logger *slog.Logger) *Worker {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	w := NewWorker(q, e, logger)
+	w := NewWorker(q, e, logger, nil)
 	w.lease = time.Second
 	w.extendEvery = 10 * time.Millisecond
 	w.idlePoll = 5 * time.Millisecond
@@ -343,4 +346,80 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+// gathered returns each series of the metric name in g: a counter's or
+// gauge's value, or a histogram's sample count, keyed by its label
+// values joined with ",".
+func gathered(t *testing.T, g prometheus.Gatherer, name string) map[string]float64 {
+	t.Helper()
+	families, err := g.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]float64{}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			var labels []string
+			for _, l := range m.GetLabel() {
+				labels = append(labels, l.GetValue())
+			}
+			key := strings.Join(labels, ",")
+			switch {
+			case m.Counter != nil:
+				out[key] = m.Counter.GetValue()
+			case m.Gauge != nil:
+				out[key] = m.Gauge.GetValue()
+			case m.Histogram != nil:
+				out[key] = float64(m.Histogram.GetSampleCount())
+			}
+		}
+	}
+	return out
+}
+
+// Each finished attempt is counted once, by its result. Chunks count as
+// soon as they are embedded, even when a newer text supersedes them:
+// the metric measures embedding work.
+func TestWorkerCountsJobResults(t *testing.T) {
+	last := testJob(4, "d.txt", "bad: last try")
+	last.Attempts = jobs.MaxAttempts
+	q := newFakeQueue(testJob(1, "a.txt", "hello"), testJob(2, "b.txt", "older text"),
+		testJob(3, "c.txt", "bad: first try"), last)
+	q.superseded = map[int64]bool{2: true}
+	embed := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
+		if strings.Contains(texts[0], "bad") {
+			return nil, errors.New("connection refused")
+		}
+		return vectors(texts), nil
+	})
+	reg := prometheus.NewRegistry()
+	m, err := NewWorkerMetrics(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorker(q, embed, slog.New(slog.DiscardHandler), m)
+	w.idlePoll = 5 * time.Millisecond
+	start(t, w)
+
+	waitFor(t, "4 finished jobs", func() bool {
+		n := 0.0
+		for _, v := range gathered(t, reg, "index_jobs_finished_total") {
+			n += v
+		}
+		return n == 4
+	})
+	want := map[string]float64{"done": 1, "superseded": 1, "retry": 1, "failed": 1}
+	if got := gathered(t, reg, "index_jobs_finished_total"); !maps.Equal(got, want) {
+		t.Fatalf("index_jobs_finished_total = %v, want %v", got, want)
+	}
+	if got := gathered(t, reg, "index_job_duration_seconds")[""]; got != 4 {
+		t.Fatalf("index_job_duration_seconds count = %v, want 4", got)
+	}
+	if got := gathered(t, reg, "index_chunks_embedded_total")[""]; got != 2 {
+		t.Fatalf("index_chunks_embedded_total = %v, want 2 (a.txt and the superseded b.txt)", got)
+	}
 }

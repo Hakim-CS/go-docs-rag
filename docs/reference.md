@@ -15,14 +15,14 @@
 | `INGEST_DIR`, `PROCESSED_DIR`, `IMAGES_DIR` | Watched folder, archive folder, uploaded images. A text file dropped in `INGEST_DIR` is queued for indexing, then moved to `PROCESSED_DIR`; a file the queue did not take (unsupported, unreadable, or a database error) stays where it is. |
 | `SEED_DIR` | Folder queued for indexing at startup, for example `./corpus`. Its files are not moved. The queue skips a file already indexed with the same embedding scheme and the same content (SHA-256), so a restart only embeds what changed; the startup line `seeded` counts `queued`, `unchanged` and `failed` files. Subfolders are ignored. Must differ from `INGEST_DIR`. Default empty (off). |
 | `HTTP_ADDR` | Web server address (default `127.0.0.1:8080`). |
-| `RAG_MODE` | `repl` (default): terminal chat plus the web server and watcher. `serve`: only the web server and watcher, until SIGINT or SIGTERM; the process exits with an error if the server cannot listen. The `-serve` flag does the same. |
+| `RAG_MODE` | `repl` (default): terminal chat plus the web server and watcher. `serve`: only the web server and watcher, until SIGINT or SIGTERM; the process exits with an error if the server cannot listen. The `-serve` flag does the same. `worker`: only the index workers and, with `METRICS_ADDR`, the metrics server: no web server, watcher, seed or REPL. It needs `DATABASE_URL` and `INDEX_WORKERS` of 1 or more, and exits with an error if the database can't be opened. The `-worker` flag does the same (with `-serve` it is a usage error). See [Scaling indexing](#scaling-indexing). |
 | `VISION_MODEL` | Optional model for `/api/caption`. |
 | `UPLOAD_API_KEY` | When set, `/api/upload`, `/api/upload/image` and `/api/caption` require `Authorization: Bearer <key>` (401 otherwise). When empty, those routes work only if `HTTP_ADDR` is a loopback address (`127.0.0.1`, `localhost`) and return 503 on any other bind. The chat page never sends the key, so it shows its upload buttons only when they work: a database is configured, no key is set and the bind is loopback (the image button also needs `IMAGES_DIR`). Otherwise upload with `curl` (below). |
 | `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). The query rewrite has its own 15 s limit and then falls back to the last user message. |
 | `RATE_LIMIT_PER_MIN` | Requests per minute per client IP, counted across the chat and upload routes together (default 30; 429 when exceeded). The key is the TCP peer address, so behind a reverse proxy all clients share one budget. |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
 | `METRICS_ADDR` | Address of a second listener that serves only `/metrics` (Prometheus format), for example `127.0.0.1:9090`. Must use another port than `HTTP_ADDR`. Default empty (off). The compose file sets `0.0.0.0:9090` without publishing it. See [Metrics](#metrics). |
-| `INDEX_WORKERS` | Index jobs this process runs at once (default 1). Each worker chunks and embeds one source at a time; with a CPU embedding model more workers mostly compete for the same cores. `0` runs no workers in this process. See [Database](#database). |
+| `INDEX_WORKERS` | Index jobs this process runs at once (default 1). Each worker chunks and embeds one source at a time; with a CPU embedding model more workers mostly compete for the same cores. `0` runs no workers in this process: set it on the API process when `worker` replicas do the indexing. See [Database](#database). |
 
 Changing the embedding model or dimension requires a fresh table: `docker compose down -v` (this deletes the local database volume) and re-ingest. Changing the document prefix only needs a re-ingest; the app logs a warning at startup when stored chunks were embedded differently.
 
@@ -41,6 +41,17 @@ Enqueueing a text for a source does one of three things, in one transaction with
 Upgrading a database from before `sources` existed (migration 2) adds one `indexed` row per source already in `documents`, so nothing is re-embedded. The hash and scheme are copied only when all of a source's chunks agree on them; otherwise they stay empty and the next enqueue re-indexes that source. `raw_text` stays empty until the same text is enqueued again.
 
 Workers (`INDEX_WORKERS` per process) run the jobs. A worker claims the oldest runnable job with `FOR UPDATE SKIP LOCKED`, so two workers never take the same one, and holds it with a 60 s lease that it extends every 20 s while it chunks and embeds (outside any transaction). It then writes the chunks and marks the source `indexed` in one transaction with the source row locked, but only if the job is still its own and the source still wants the text it embedded; otherwise a newer text was enqueued, the job becomes `superseded`, and the newer text's job does the work. A failed job is queued again after 10 s, 20 s, 40 s and so on (at most 10 min); after 5 attempts the job and its source are `failed` with the last error (the source stays `queued` if a newer text is waiting). A job whose worker crashed comes back when its lease runs out, and that counts as an attempt, so a text that crashes every worker stops after 5. On shutdown a worker stops claiming and cancels the embedding in progress: that job is not failed, and is retried when its lease runs out (so up to 60 s after the next start). An embedding that already finished is still written.
+
+### Scaling indexing
+
+Every process that runs workers takes jobs from the same table, and `SKIP LOCKED` keeps them apart, so indexing scales by adding processes. Run the API with `INDEX_WORKERS=0` and the same image with `-worker` (or `RAG_MODE=worker`) as many times as needed; each worker replica runs `INDEX_WORKERS` workers. With the compose file:
+
+```sh
+INDEX_WORKERS=0 docker compose up -d                              # the API only queues
+docker compose run -d --no-deps -e INDEX_WORKERS=1 app -worker    # once per worker replica
+```
+
+The image's command is `-serve`; `-worker` replaces it. On one machine with a CPU embedding model, more workers mostly share the same cores: scale across machines, or with a GPU or a hosted embedding endpoint.
 
 ## Logs
 
@@ -61,9 +72,17 @@ With `METRICS_ADDR` set, the app serves Prometheus metrics at `/metrics` on that
 | --- | --- | --- |
 | `http_request_duration_seconds` | histogram, buckets 5 ms to 120 s (chat streams last up to `CHAT_TIMEOUT`) | `method`, `route`, `code` |
 | `http_requests_in_flight` | gauge | none |
+| `index_jobs_finished_total` | counter: job attempts that ended | `result`: `done`, `superseded` (a newer text came in), `retry` (failed, will run again) or `failed` (no attempts left) |
+| `index_job_duration_seconds` | histogram, buckets 1 s to 1 h: claim to the end of the write, per finished attempt | none |
+| `index_chunks_embedded_total` | counter: chunks embedded, also those of a superseded job (it measures embedding work) | none |
+| `index_jobs` | gauge: jobs in the database, counted at scrape time (one `GROUP BY` query, 2 s timeout); every status is reported, 0 included | `status`: `queued`, `running`, `done`, `failed`, `superseded` |
+| `db_pool_acquired_conns`, `db_pool_idle_conns`, `db_pool_total_conns`, `db_pool_max_conns` | gauges from the connection pool | none |
+| `db_pool_acquire_wait_seconds_total` | counter: time callers waited because no connection was idle (one was opening, or all were in use). Growing fast with `acquired` = `max`: the pool is too small | none |
 | `go_*`, `process_*` | Go runtime and process (CPU, memory, open files) | none |
 
 `route` is the same value as in the access log: the matched pattern (`/images/*`, not the file name) or `unmatched`. `method` is one of the standard methods or `other`. Both are bounded, so random paths and invented methods can't create new series.
+
+The job counters are per process: sum them over the API and worker replicas. `index_jobs` reads the shared table, so every replica reports the same numbers; use one of them (`max`), not the sum. If the database can't answer, `index_jobs` is left out of that scrape (never reported as 0) and the error is logged; the other metrics are still served, so the pool metrics can show the outage. Attempts cut short by shutdown or a lost lease are not counted as finished: they are logged (`result` `interrupted` or `lease_lost`) and finish later on some worker.
 
 ## HTTP API
 

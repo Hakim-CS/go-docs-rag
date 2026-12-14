@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -155,5 +157,50 @@ func TestRunMetricsServesRegistry(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunMetrics did not return after cancel")
+	}
+}
+
+// brokenCollector fails every Collect, as the queue collector does while
+// the database is down.
+type brokenCollector struct{ desc *prometheus.Desc }
+
+func (c brokenCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+func (c brokenCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.NewInvalidMetric(c.desc, errors.New("database down"))
+}
+
+// A database outage must not blank the whole page: the pool and HTTP
+// metrics are what show the outage. The failing collector's series is
+// left out (never reported as 0) and the error is logged.
+func TestRunMetricsServesOtherSeriesWhenACollectorFails(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	up := prometheus.NewGauge(prometheus.GaugeOpts{Name: "still_here", Help: "h"})
+	up.Set(1)
+	reg.MustRegister(up, brokenCollector{prometheus.NewDesc("broken_total", "h", nil, nil)})
+	logger, logs := captureLogs(slog.LevelInfo)
+	addr := freeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = RunMetrics(ctx, addr, reg, logger) }()
+
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if c, err := net.Dial("tcp", addr); err == nil {
+			_ = c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("metrics server never listened")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	code, body := get(t, "http://"+addr+"/metrics")
+	if code != http.StatusOK || !strings.Contains(body, "still_here 1") {
+		t.Fatalf("GET /metrics = %d, body:\n%s", code, body)
+	}
+	if strings.Contains(body, "broken_total") {
+		t.Fatalf("the failed series was served:\n%s", body)
+	}
+	if !strings.Contains(logs.String(), "database down") {
+		t.Fatalf("collector error not logged; logs: %s", logs.String())
 	}
 }
