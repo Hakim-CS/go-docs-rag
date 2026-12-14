@@ -24,6 +24,7 @@ func TestResetKeepsMigrations(t *testing.T) {
 		`INSERT INTO documents (id, content, embedding, source_id) SELECT 'a.txt#0', 'c', '[1,2,3]', id FROM sources`,
 		`INSERT INTO projects (name) VALUES ('std')`,
 		`INSERT INTO project_sources SELECT p.id, s.id FROM projects p, sources s`,
+		`INSERT INTO api_keys (name, prefix, sha256, scope) VALUES ('ci', 'gdr_x', '\x00', 'read')`,
 	} {
 		if _, err := pool.Exec(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -58,6 +59,14 @@ func TestResetKeepsMigrations(t *testing.T) {
 		if n != 0 {
 			t.Errorf("%s has %d rows after Reset, want 0", table, n)
 		}
+	}
+	// Keys are not index data: a reset must not lock their owners out.
+	var nKeys int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM api_keys`).Scan(&nKeys); err != nil {
+		t.Fatal(err)
+	}
+	if nKeys != 1 {
+		t.Errorf("api_keys has %d rows after Reset, want 1", nKeys)
 	}
 	if after := versions(); len(after) == 0 || !slices.Equal(after, before) {
 		t.Errorf("schema_migrations = %v after Reset, want %v", after, before)

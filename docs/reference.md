@@ -36,6 +36,7 @@ Tables:
 - `documents`: one row per chunk: text, JSONB metadata (`source`, `embed_scheme`, `content_sha256`, ...) and the embedding, with an HNSW index. `source_id` links the chunk to its `sources` row (deleting the source deletes its chunks); it is empty for images, which are indexed without the queue.
 - `sources`: one row per indexed document (a corpus file or an upload), by unique `name`. `raw_text` keeps the text, so a new embedding model can re-index it without the original file. `content_sha256` (hex SHA-256 of the text) is the version wanted; `embed_scheme`, `chunks` and `indexed_at` describe the stored chunks. `status` is `queued`, `indexed` or `failed`, with `last_error`.
 - `projects` and `project_sources`: a project is a named set of sources (a team's dependencies, or the standard library). A source can be in many projects; its chunks are stored once. Names are 1 to 64 letters, digits, `.`, `_` or `-`, starting with a letter or digit. A project's set is replaced whole, in one transaction: if any name has no source, nothing changes.
+- `api_keys`: one row per API key (see [API keys](#api-keys)): `name`, `scope`, `prefix` (the key's first 12 characters), the key's SHA-256, `created_at`, `last_used_at` and `revoked_at`. The key itself is not stored. The eval's reset of its database keeps this table.
 - `index_jobs`: the indexing queue. `status` is `queued`, `running`, `done`, `failed` or `superseded`, with `attempts`, `last_error`, `run_after` (retry backoff), `lease_until` and `worker_id`. A source has at most one queued job (a partial unique index); a running job may exist next to it.
 
 Enqueueing a text for a source does one of three things, in one transaction with the source row locked: nothing, if that text is already indexed with the current embedding scheme; return the job already queued or running for that text; or store the text and queue a job (a queued job is reused, because a job reads the newest text when it starts). Names are 1 to 512 bytes of UTF-8 without NUL; the text must be UTF-8 without NUL and not blank.
@@ -87,6 +88,28 @@ With `METRICS_ADDR` set, the app serves Prometheus metrics at `/metrics` on that
 `route` is the same value as in the access log: the matched pattern (`/images/*`, not the file name) or `unmatched`. `method` is one of the standard methods or `other`. Both are bounded, so random paths and invented methods can't create new series.
 
 The job counters are per process: sum them over the API and worker replicas. `index_jobs` reads the shared table, so every replica reports the same numbers; use one of them (`max`), not the sum. If the database can't answer, `index_jobs` is left out of that scrape (never reported as 0) and the error is logged; the other metrics are still served, so the pool metrics can show the outage. Attempts cut short by shutdown or a lost lease are not counted as finished: they are logged (`result` `interrupted` or `lease_lost`) and finish later on some worker.
+
+## API keys
+
+A key is `gdr_` followed by 43 random base64url characters (256 bits). Only its SHA-256 is stored, and a key is found by that hash; a fast hash is enough because a random 256-bit key can't be guessed. The first 12 characters (`prefix`) are kept to tell keys apart in a list.
+
+Each key has a scope, and each scope allows everything the ones below it do:
+
+| Scope | Allows |
+| --- | --- |
+| `read` | search and status |
+| `write` | read, plus upload and push |
+| `admin` | write, plus creating and revoking keys and projects |
+
+Create a key with the binary itself. It writes to the database directly, so there is no default password or bootstrap key. It needs `DATABASE_URL` (and `EMBEDDING_DIM` if it is not 768), and applies the migrations like the server does:
+
+```sh
+KEY=$(rag admin create-key -name ci -scope write)
+```
+
+Only the key goes to stdout; a note with its ID, prefix and scope goes to stderr. The key is shown this once. A missing `-name`, a scope other than `read`, `write` or `admin`, or a missing `DATABASE_URL` exits 2 before connecting; a database error exits 1. Names are 1 to 64 bytes of UTF-8 without control characters. A key that is revoked or unknown is refused the same way, so a client can't tell the two apart. `last_used_at` is written at most once a minute per key.
+
+The HTTP routes don't check these keys yet; `UPLOAD_API_KEY` still guards the upload routes.
 
 ## HTTP API
 

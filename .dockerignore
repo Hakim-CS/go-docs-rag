@@ -11,6 +11,7 @@
 !db
 !ingest
 !jobs
+!keys
 !llm
 !projects
 !rag
