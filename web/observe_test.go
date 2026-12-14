@@ -177,7 +177,8 @@ func TestHealthProbesLogAtDebug(t *testing.T) {
 		}
 		return records(t, buf)
 	}
-	if recs := probe(slog.LevelInfo); len(recs) != 0 {
+	// Only the access lines: New logs its access mode at info once.
+	if recs := withMsg(probe(slog.LevelInfo), "http request"); len(recs) != 0 {
 		t.Fatalf("probes logged at info: %v", recs)
 	}
 	recs := withMsg(probe(slog.LevelDebug), "http request")
@@ -223,7 +224,7 @@ func TestChatStreamFlushesThroughMiddleware(t *testing.T) {
 	defer model.Close()
 
 	w := httptest.NewRecorder()
-	newTestServer(t, model.URL, Options{}).Routes().
+	newTestServer(t, model.URL, Options{HTTPAddr: loopbackAddr}).Routes().
 		ServeHTTP(w, chatRequestWith("application/json", `{"messages":[{"role":"user","content":"hi"}]}`))
 	body := w.Body.String()
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" ||

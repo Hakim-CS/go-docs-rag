@@ -54,7 +54,7 @@ func TestMetricsLabelRequestsByRoutePattern(t *testing.T) {
 		}
 	}
 	reg := prometheus.NewRegistry()
-	h := newTestServer(t, "", Options{Metrics: reg, ImagesDir: dir}).Routes()
+	h := newTestServer(t, "", Options{Metrics: reg, ImagesDir: dir, HTTPAddr: loopbackAddr}).Routes()
 	for _, p := range []string{"/images/a.png", "/images/b.png", "/nope-1", "/nope-2"} {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, p, nil))
 	}

@@ -8,7 +8,7 @@ import (
 
 func TestLoadAppliesSafeDefaults(t *testing.T) {
 	for _, k := range []string{"OPENAI_BASE_URL", "OPENAI_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM",
-		"UPLOAD_API_KEY", "CHAT_TIMEOUT", "RATE_LIMIT_PER_MIN", "LOG_LEVEL"} {
+		"PUBLIC_READ", "CHAT_TIMEOUT", "RATE_LIMIT_PER_MIN", "LOG_LEVEL"} {
 		t.Setenv(k, "")
 	}
 	c := Load()
@@ -18,8 +18,8 @@ func TestLoadAppliesSafeDefaults(t *testing.T) {
 	if c.EmbeddingDim != 768 {
 		t.Fatalf("EmbeddingDim = %d", c.EmbeddingDim)
 	}
-	if c.UploadAPIKey != "" || c.ChatTimeout != 120*time.Second || c.RateLimitPerMin != 30 {
-		t.Fatalf("UploadAPIKey = %q, ChatTimeout = %v, RateLimitPerMin = %d", c.UploadAPIKey, c.ChatTimeout, c.RateLimitPerMin)
+	if c.PublicRead || c.ChatTimeout != 120*time.Second || c.RateLimitPerMin != 30 {
+		t.Fatalf("PublicRead = %v, ChatTimeout = %v, RateLimitPerMin = %d", c.PublicRead, c.ChatTimeout, c.RateLimitPerMin)
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("default config invalid: %v", err)
@@ -27,12 +27,22 @@ func TestLoadAppliesSafeDefaults(t *testing.T) {
 }
 
 func TestLoadReadsServerLimits(t *testing.T) {
-	t.Setenv("UPLOAD_API_KEY", "s3cret")
 	t.Setenv("CHAT_TIMEOUT", "45s")
 	t.Setenv("RATE_LIMIT_PER_MIN", "5")
 	c := Load()
-	if c.UploadAPIKey != "s3cret" || c.ChatTimeout != 45*time.Second || c.RateLimitPerMin != 5 {
-		t.Fatalf("UploadAPIKey = %q, ChatTimeout = %v, RateLimitPerMin = %d", c.UploadAPIKey, c.ChatTimeout, c.RateLimitPerMin)
+	if c.ChatTimeout != 45*time.Second || c.RateLimitPerMin != 5 {
+		t.Fatalf("ChatTimeout = %v, RateLimitPerMin = %d", c.ChatTimeout, c.RateLimitPerMin)
+	}
+}
+
+// Only true or 1 opens the read routes; anything else, a typo included,
+// keeps them closed.
+func TestLoadReadsPublicRead(t *testing.T) {
+	for v, want := range map[string]bool{"true": true, "1": true, "TRUE": true, "": false, "false": false, "0": false, "yes": false, "ture": false} {
+		t.Setenv("PUBLIC_READ", v)
+		if got := Load().PublicRead; got != want {
+			t.Errorf("PUBLIC_READ=%q: PublicRead = %v, want %v", v, got, want)
+		}
 	}
 }
 

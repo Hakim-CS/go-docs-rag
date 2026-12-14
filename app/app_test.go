@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -191,5 +193,22 @@ func TestWorkerModeFailsWithoutDatabase(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run kept running without a database")
+	}
+}
+
+// UPLOAD_API_KEY is gone. A server that still sets it gets a warning, not
+// an open upload route: writes need a key from rag admin create-key.
+func TestUploadAPIKeyIsIgnoredWithAWarning(t *testing.T) {
+	for _, c := range []struct {
+		value string
+		warn  bool
+	}{{"s3cret", true}, {"", false}} {
+		t.Setenv("UPLOAD_API_KEY", c.value)
+		var buf bytes.Buffer
+		warnRemovedSettings(slog.New(slog.NewJSONHandler(&buf, nil)))
+		got := strings.Contains(buf.String(), "UPLOAD_API_KEY is no longer used; create a key with rag admin create-key")
+		if got != c.warn || strings.Contains(buf.String(), "s3cret") {
+			t.Errorf("UPLOAD_API_KEY=%q: log %q, want warning %v and never the value", c.value, buf.String(), c.warn)
+		}
 	}
 }

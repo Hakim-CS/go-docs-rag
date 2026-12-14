@@ -11,6 +11,7 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
 	"github.com/Hakim-CS/go-docs-rag/jobs"
+	"github.com/Hakim-CS/go-docs-rag/keys"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/Hakim-CS/go-docs-rag/rag"
@@ -35,6 +36,7 @@ func Run(parent context.Context, cfg config.Config) error {
 	// JSON on stderr: one record per line for a log collector, and apart
 	// from the chat on stdout.
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.SlogLevel()}))
+	warnRemovedSettings(logger)
 
 	ctx, cancel := context.WithCancel(parent)
 
@@ -85,7 +87,11 @@ func Run(parent context.Context, cfg config.Config) error {
 	// store is only set when there is a pool.
 	var store vector.Store
 	var sources web.SourceQueue // same reason as store
+	var keyStore web.KeyStore
+	var projectStore web.ProjectStore
 	if pool != nil {
+		keyStore = keys.New(pool)
+		projectStore = projects.New(pool)
 		pg := pgvector.New(pool)
 		store = pg
 		logger.Info("vector store ready")
@@ -149,7 +155,9 @@ func Run(parent context.Context, cfg config.Config) error {
 		ProcessedDir:     cfg.ProcessedDir,
 		ImagesDir:        cfg.ImageDir,
 		HTTPAddr:         cfg.HTTPAddr,
-		UploadAPIKey:     cfg.UploadAPIKey,
+		Keys:             keyStore,
+		Projects:         projectStore,
+		PublicRead:       cfg.PublicRead,
 		ChatTimeout:      cfg.ChatTimeout,
 		RateLimitPerMin:  cfg.RateLimitPerMin,
 		Logger:           logger,
@@ -196,4 +204,14 @@ func openDatabase(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error)
 		return nil, nil
 	}
 	return db.Open(ctx, cfg.DatabaseURL, cfg.EmbeddingDim)
+}
+
+// warnRemovedSettings names settings that no longer do anything, so an
+// operator doesn't believe they still apply. UPLOAD_API_KEY was the one
+// shared upload key; scoped keys replace it. Ignoring it fails closed:
+// on a public bind, uploads need a write key.
+func warnRemovedSettings(logger *slog.Logger) {
+	if os.Getenv("UPLOAD_API_KEY") != "" {
+		logger.Warn("UPLOAD_API_KEY is no longer used; create a key with rag admin create-key")
+	}
 }

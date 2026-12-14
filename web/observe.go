@@ -24,6 +24,20 @@ var clientRequestID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 
 type requestIDKey struct{}
 
+// requestState is what the inner middleware tells observe about a request
+// for its access line: the ID of the key it authenticated with (0: none).
+type requestState struct {
+	keyID int64
+}
+
+type requestStateKey struct{}
+
+// stateFrom returns the request's state, or nil outside observe.
+func stateFrom(ctx context.Context) *requestState {
+	st, _ := ctx.Value(requestStateKey{}).(*requestState)
+	return st
+}
+
 func newRequestID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:]) // never fails: since Go 1.24 it crashes the program instead
@@ -63,6 +77,8 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		}
 		w.Header().Set(requestIDHeader, id)
 		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
+		st := &requestState{}
+		ctx = context.WithValue(ctx, requestStateKey{}, st)
 		// The wrapper keeps http.Flusher, which the chat stream needs.
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		if s.metrics != nil {
@@ -79,7 +95,7 @@ func (s *Server) observe(next http.Handler) http.Handler {
 			}
 			d := time.Since(start)
 			route, status := routePattern(ctx), responseStatus(ww)
-			s.logRequest(ctx, r, route, status, ww.BytesWritten(), d)
+			s.logRequest(ctx, r, st, route, status, ww.BytesWritten(), d)
 			if s.metrics != nil {
 				s.metrics.inFlight.Dec()
 				s.metrics.duration.WithLabelValues(metricMethod(r.Method), route, strconv.Itoa(status)).Observe(d.Seconds())
@@ -94,13 +110,14 @@ func (s *Server) observe(next http.Handler) http.Handler {
 
 // logRequest writes the access line. It names the matched route pattern
 // next to the path, and leaves out the query string (it can name private
-// code) and every header (Authorization holds a key).
-func (s *Server) logRequest(ctx context.Context, r *http.Request, route string, status, bytes int, d time.Duration) {
+// code) and every header (Authorization holds a key). A request that
+// authenticated is named by its key's ID, never the key or its prefix.
+func (s *Server) logRequest(ctx context.Context, r *http.Request, st *requestState, route string, status, bytes int, d time.Duration) {
 	level := slog.LevelInfo
 	if route == "/healthz" || route == "/readyz" {
 		level = slog.LevelDebug // probes come every few seconds
 	}
-	s.logger.LogAttrs(ctx, level, "http request",
+	attrs := []slog.Attr{
 		slog.String("method", r.Method),
 		slog.String("route", route),
 		slog.String("path", r.URL.Path),
@@ -108,7 +125,11 @@ func (s *Server) logRequest(ctx context.Context, r *http.Request, route string, 
 		slog.Int("bytes", bytes),
 		slog.Float64("duration_ms", float64(d.Microseconds())/1000),
 		slog.String("remote_addr", r.RemoteAddr),
-	)
+	}
+	if st.keyID != 0 {
+		attrs = append(attrs, slog.Int64("key_id", st.keyID))
+	}
+	s.logger.LogAttrs(ctx, level, "http request", attrs...)
 }
 
 // responseStatus is the status the client got.

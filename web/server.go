@@ -2,14 +2,13 @@ package web
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
 	"github.com/Hakim-CS/go-docs-rag/jobs"
+	"github.com/Hakim-CS/go-docs-rag/keys"
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/rag"
 	"github.com/Hakim-CS/go-docs-rag/vector"
@@ -17,7 +16,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,7 +24,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/httprate"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -81,17 +78,23 @@ type Options struct {
 	Queue        SourceQueue
 	ProcessedDir string
 	ImagesDir    string
-	// HTTPAddr is the listen address. Without an UploadAPIKey, uploads
-	// are only accepted when it is a loopback address.
+	// HTTPAddr is the listen address. On a loopback address every route
+	// is open; on any other, each route needs a key with its scope.
 	HTTPAddr string
-	// UploadAPIKey, when set, must be sent as "Authorization: Bearer <key>"
-	// to the upload and caption routes.
-	UploadAPIKey string
+	// Keys checks the keys sent as "Authorization: Bearer <key>" and backs
+	// the key admin routes; nil (no database) ignores the header.
+	Keys KeyStore
+	// Projects backs POST /v1/projects; nil (no database) answers 503.
+	Projects ProjectStore
+	// PublicRead opens the read routes to requests without a key on a
+	// non-loopback bind.
+	PublicRead bool
 	// ChatTimeout bounds one chat request (retrieval and stream); 0 means
 	// no limit.
 	ChatTimeout time.Duration
-	// RateLimitPerMin is the per-IP request budget for the chat and upload
-	// routes together; 0 disables the limit.
+	// RateLimitPerMin is the request budget per minute over every /api and
+	// /v1 route together, per key (per client IP without one); 0 disables
+	// the limit.
 	RateLimitPerMin int
 	// Logger receives the access lines and handler errors, each tagged
 	// with its request ID; nil discards them.
@@ -115,8 +118,10 @@ type Server struct {
 	system       string
 	title        string
 	addr         string
-	uploadKey    string
-	uploadLocal  bool
+	loopback     bool // every route is open
+	publicRead   bool
+	keys         KeyStore
+	projects     ProjectStore
 	chatTimeout  time.Duration
 	ratePerMin   int
 }
@@ -142,7 +147,7 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 		}
 	}
 
-	return &Server{
+	s := &Server{
 		logger:       slog.New(requestIDHandler{logger.Handler()}),
 		metrics:      metrics,
 		client:       client,
@@ -156,11 +161,15 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 		system:       readSystemPrompt(opts.SystemPromptFile),
 		title:        title,
 		addr:         opts.HTTPAddr,
-		uploadKey:    opts.UploadAPIKey,
-		uploadLocal:  isLoopbackAddr(opts.HTTPAddr),
+		loopback:     isLoopbackAddr(opts.HTTPAddr),
+		publicRead:   opts.PublicRead,
+		keys:         opts.Keys,
+		projects:     opts.Projects,
 		chatTimeout:  opts.ChatTimeout,
 		ratePerMin:   opts.RateLimitPerMin,
-	}, nil
+	}
+	s.logAccessMode()
+	return s, nil
 }
 
 func (s *Server) Routes() http.Handler {
@@ -170,86 +179,40 @@ func (s *Server) Routes() http.Handler {
 	r.Get("/readyz", s.handleReady)
 	r.Get("/chat", s.handleChatPage)
 
+	// Every other route has a scope (see require). authenticate runs
+	// first, so the limiter can count per key.
 	r.Group(func(r chi.Router) {
-		if s.ratePerMin > 0 {
-			r.Use(limitByClientIP(s.ratePerMin))
-		}
-		r.With(s.injectionDefense).Post("/api/chat/stream", s.handleChatStream)
-		r.Get("/v1/sources/*", s.handleSourceStatus)
+		r.Use(s.authenticate)
+		read, write, admin := s.require(keys.Read), s.require(keys.Write), s.require(keys.Admin)
 
+		// The API: one request budget over all of it.
 		r.Group(func(r chi.Router) {
-			r.Use(s.requireUploadAuth)
-			r.With(s.injectionDefense).Post("/api/upload", s.handleUpload)
+			if s.ratePerMin > 0 {
+				r.Use(limit(s.ratePerMin))
+			}
+			r.With(read, s.injectionDefense).Post("/api/chat/stream", s.handleChatStream)
+			r.With(read).Get("/v1/sources/*", s.handleSourceStatus)
+
+			r.With(write, s.injectionDefense).Post("/api/upload", s.handleUpload)
 			if s.imagesDir != "" {
-				r.With(s.injectionDefense).Post("/api/upload/image", s.handleUploadImage)
+				r.With(write, s.injectionDefense).Post("/api/upload/image", s.handleUploadImage)
 			}
 			if s.client.HasVision() {
-				r.Post("/api/caption", s.handleCaption)
+				r.With(write).Post("/api/caption", s.handleCaption)
 			}
-		})
-	})
 
-	if s.imagesDir != "" {
-		r.Handle("/images/*", http.StripPrefix("/images", noDirListing(http.FileServer(http.Dir(s.imagesDir)))))
-	}
+			r.With(admin).Get("/v1/keys", s.handleListKeys)
+			r.With(admin).Post("/v1/keys", s.handleCreateKey)
+			r.With(admin).Delete("/v1/keys/{id}", s.handleRevokeKey)
+			r.With(admin).Post("/v1/projects", s.handleCreateProject)
+		})
+
+		if s.imagesDir != "" {
+			r.With(read).Handle("/images/*", http.StripPrefix("/images", noDirListing(http.FileServer(http.Dir(s.imagesDir)))))
+		}
+	})
 
 	return r
-}
-
-// limitByClientIP allows perMin requests per minute per client IP, counted
-// across every route it wraps. The key is the TCP peer (RemoteAddr), not
-// X-Forwarded-For, which a client can forge. Behind a reverse proxy every
-// client would share the proxy's budget.
-func limitByClientIP(perMin int) func(http.Handler) http.Handler {
-	return httprate.LimitBy(perMin, time.Minute, func(r *http.Request) (string, error) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			host = r.RemoteAddr
-		}
-		return httprate.CanonicalizeIP(host), nil
-	})
-}
-
-// requireUploadAuth guards the routes that write to the index or spend
-// model calls on an uploaded file. With a key, the request must carry it
-// as a bearer token. Without one, they only work when the server listens
-// on loopback, so a public bind never exposes unauthenticated uploads.
-func (s *Server) requireUploadAuth(next http.Handler) http.Handler {
-	want := sha256.Sum256([]byte(s.uploadKey))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.uploadKey == "" {
-			if !s.uploadLocal {
-				http.Error(w, "uploads are disabled: set UPLOAD_API_KEY or bind HTTP_ADDR to 127.0.0.1", http.StatusServiceUnavailable)
-				return
-			}
-			next.ServeHTTP(w, r)
-			return
-		}
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		// Comparing hashes keeps the comparison constant-time even when
-		// the lengths differ.
-		got := sha256.Sum256([]byte(token))
-		if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// isLoopbackAddr reports whether a listen address only accepts local
-// connections. ":8080" and "0.0.0.0:8080" listen on every interface.
-func isLoopbackAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // serverError logs err and sends only msg, so internal details (paths,
@@ -640,10 +603,10 @@ func validateHistory(msgs []llm.Message) error {
 }
 
 // pageCanUpload reports whether the chat page's upload buttons would
-// work. The page never sends UPLOAD_API_KEY, so with a key set, or on a
-// non-loopback bind without one, every upload from it would fail.
+// work. The page never sends a key, so only a loopback bind, where every
+// route is open, lets it upload.
 func (s *Server) pageCanUpload() bool {
-	return s.store != nil && s.uploadKey == "" && s.uploadLocal
+	return s.store != nil && s.loopback
 }
 
 func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +615,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 	images := upload && s.imagesDir != ""
 	if err := s.tpl.ExecuteTemplate(w, "chat.gohtml", map[string]any{
 		"Title":              s.title,
+		"KeyRequired":        !s.loopback && !s.publicRead, // the page can't send one
 		"UploadEnabled":      upload,
 		"ImageUploadEnabled": images,
 		"CaptionEnabled":     images && s.client.HasVision(),
@@ -661,8 +625,8 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 }
 
 // Run serves on Options.HTTPAddr until ctx is cancelled. The address
-// comes from Options, not a parameter, because the upload guard decides
-// from it whether uploads without a key are safe.
+// comes from Options, not a parameter, because the access rules depend on
+// it: a loopback bind needs no key.
 func (s *Server) Run(ctx context.Context) error {
 	return serve(ctx, newHTTPServer(s.addr, s.Routes(), s.logger))
 }

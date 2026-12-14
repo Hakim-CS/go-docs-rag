@@ -68,14 +68,14 @@ type Config struct {
 	// the seeded files) and the one the eval searches.
 	SeedProject string
 
-	// UploadAPIKey, when set, is required as "Authorization: Bearer <key>"
-	// on the upload and caption routes. When empty those routes only work
-	// if HTTPAddr is a loopback address.
-	UploadAPIKey string
+	// PublicRead opens the read routes (chat, search, source status) to
+	// requests without a key on a non-loopback bind. Write and admin
+	// routes always need a key there.
+	PublicRead bool
 	// ChatTimeout bounds one chat request: retrieval plus the whole stream.
 	ChatTimeout time.Duration
-	// RateLimitPerMin is the request budget per client IP per minute,
-	// shared by the chat and upload routes.
+	// RateLimitPerMin is the request budget per minute over every API
+	// route together, counted per key, or per client IP without one.
 	RateLimitPerMin int
 
 	// Mode is ModeREPL (terminal chat in the foreground), ModeServe (web
@@ -210,7 +210,7 @@ func Load() Config {
 		HTTPAddr:                envOr("HTTP_ADDR", "127.0.0.1:8080"),
 		ImageDir:                envOr("IMAGES_DIR", "./documents/images"),
 		VisionModel:             os.Getenv("VISION_MODEL"),
-		UploadAPIKey:            os.Getenv("UPLOAD_API_KEY"),
+		PublicRead:              isTrue(os.Getenv("PUBLIC_READ")),
 		ChatTimeout:             durationOr(os.Getenv("CHAT_TIMEOUT"), 120*time.Second),
 		RateLimitPerMin:         atoiOr(os.Getenv("RATE_LIMIT_PER_MIN"), 30),
 		Mode:                    envOr("RAG_MODE", ModeREPL),
@@ -229,6 +229,12 @@ func Load() Config {
 		}
 	}
 	return cfg
+}
+
+// isTrue accepts true (any case) or 1. Anything else, a typo included, is
+// false, so a mistyped PUBLIC_READ keeps the read routes closed.
+func isTrue(s string) bool {
+	return strings.EqualFold(s, "true") || s == "1"
 }
 
 func envOr(key, fallback string) string {
