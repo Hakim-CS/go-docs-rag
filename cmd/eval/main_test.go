@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -216,5 +217,72 @@ func TestGatedMatchesRetrieverAtEveryFloor(t *testing.T) {
 					floor, cases[i].Question, got[i].rank, got[i].hits, want.rank, want.hits)
 			}
 		}
+	}
+}
+
+// agreementStore answers Query and QueryExact with one score per project.
+// diff[project] names the question index where the index differs from
+// the exact scan.
+type agreementStore struct {
+	diff map[string]int
+}
+
+func (s agreementStore) Query(_ context.Context, vec []float32, _ int, project string) ([]vector.Result, error) {
+	score := float32(0.9)
+	if i, ok := s.diff[project]; ok && i == int(vec[0]) {
+		score = 0.5
+	}
+	return []vector.Result{{Score: score}}, nil
+}
+
+func (agreementStore) QueryExact(context.Context, []float32, int, string) ([]vector.Result, error) {
+	return []vector.Result{{Score: 0.9}}, nil
+}
+
+// countingEmbedder counts EmbedQuery calls.
+type countingEmbedder struct {
+	stubEmbedder
+	calls *int
+}
+
+func (e countingEmbedder) EmbedQuery(ctx context.Context, q string) ([]float32, error) {
+	*e.calls++
+	return e.stubEmbedder.EmbedQuery(ctx, q)
+}
+
+// Every scope is checked: the whole index first, then each project, each
+// question embedded once.
+func TestIndexAgreementCoversEveryScope(t *testing.T) {
+	cases := []Case{{Question: "q0"}, {Question: "q1"}}
+	var calls int
+	embedder := countingEmbedder{stubEmbedder{questions: []string{"q0", "q1"}}, &calls}
+	store := agreementStore{diff: map[string]int{"b": 1}}
+
+	got, err := indexAgreement(context.Background(), store, embedder, cases, 5, []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []scopeAgreement{{Project: "", Agree: 2}, {Project: "a", Agree: 2}, {Project: "b", Agree: 1}}
+	if !slices.Equal(got, want) {
+		t.Errorf("agreement = %+v, want %+v", got, want)
+	}
+	if calls != len(cases) {
+		t.Errorf("EmbedQuery called %d times, want %d (once per question)", calls, len(cases))
+	}
+}
+
+// One report row per scope, the whole index first, and a warning naming
+// each scope below N / N.
+func TestAgreementRowsCoverEveryScope(t *testing.T) {
+	rows, warnings := agreementReport(5, 3, []scopeAgreement{{Project: "", Agree: 3}, {Project: "std", Agree: 2}})
+	wantRows := []string{
+		"| Index matches exact search (top-5 scores), all | 3 / 3 |",
+		"| Index matches exact search (top-5 scores), project std | 2 / 3 |",
+	}
+	if !slices.Equal(rows, wantRows) {
+		t.Errorf("rows =\n%s\nwant\n%s", strings.Join(rows, "\n"), strings.Join(wantRows, "\n"))
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "project std") || !strings.Contains(warnings[0], "1 question") {
+		t.Errorf("warnings = %q, want one naming project std and 1 question", warnings)
 	}
 }

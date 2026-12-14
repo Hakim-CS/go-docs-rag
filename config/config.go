@@ -5,6 +5,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/joho/godotenv"
 )
 
@@ -62,6 +64,9 @@ type Config struct {
 	// SeedDir, when set, is indexed at startup without moving its files;
 	// unchanged files are skipped (see ingest.Seed). Empty disables it.
 	SeedDir string
+	// SeedProject is the project the seed fills (its set becomes exactly
+	// the seeded files) and the one the eval searches.
+	SeedProject string
 
 	// UploadAPIKey, when set, is required as "Authorization: Bearer <key>"
 	// on the upload and caption routes. When empty those routes only work
@@ -115,6 +120,9 @@ func (c Config) SlogLevel() slog.Level {
 	return logLevels[strings.ToLower(c.LogLevel)]
 }
 
+// DefaultSeedProject holds the standard library docs in corpus/.
+const DefaultSeedProject = "std"
+
 // DefaultMinScore was chosen from the eval run recorded in
 // eval/baseline.json (nomic-embed-text over corpus/).
 const DefaultMinScore = 0.55
@@ -154,6 +162,9 @@ func (c Config) Validate() error {
 	}
 	if _, ok := logLevels[strings.ToLower(c.LogLevel)]; !ok {
 		return errors.New("LOG_LEVEL must be debug, info, warn or error")
+	}
+	if err := projects.ValidName(c.SeedProject); err != nil {
+		return fmt.Errorf("SEED_PROJECT: %w", err)
 	}
 	return c.validateMetricsAddr()
 }
@@ -195,6 +206,7 @@ func Load() Config {
 		IngestDir:               envOr("INGEST_DIR", "./documents"),
 		ProcessedDir:            envOr("PROCESSED_DIR", "./documents/processed"),
 		SeedDir:                 os.Getenv("SEED_DIR"),
+		SeedProject:             envOr("SEED_PROJECT", DefaultSeedProject),
 		HTTPAddr:                envOr("HTTP_ADDR", "127.0.0.1:8080"),
 		ImageDir:                envOr("IMAGES_DIR", "./documents/images"),
 		VisionModel:             os.Getenv("VISION_MODEL"),

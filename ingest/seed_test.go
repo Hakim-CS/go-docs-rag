@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/Hakim-CS/go-docs-rag/jobs"
+	"github.com/Hakim-CS/go-docs-rag/projects"
 )
 
 // fakeEnqueuer records the texts it is given. Names in unchanged are
@@ -60,6 +61,30 @@ func (q *fakeEnqueuer) names() []string {
 
 var quiet = slog.New(slog.DiscardHandler)
 
+// fakeProjects records what Seed asks of the projects store. exists makes
+// Create report the project as already there, as on every restart.
+type fakeProjects struct {
+	created []string
+	set     map[string][]string
+	exists  bool
+}
+
+func (p *fakeProjects) Create(_ context.Context, name string) error {
+	p.created = append(p.created, name)
+	if p.exists {
+		return projects.ErrExists
+	}
+	return nil
+}
+
+func (p *fakeProjects) SetSources(_ context.Context, project string, sources []string) (projects.Counts, error) {
+	if p.set == nil {
+		p.set = map[string][]string{}
+	}
+	p.set[project] = slices.Clone(sources)
+	return projects.Counts{Sources: len(sources)}, nil
+}
+
 func writeFiles(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {
@@ -81,7 +106,7 @@ func TestSeedEnqueuesEachSupportedFile(t *testing.T) {
 	writeFiles(t, filepath.Join(dir, "sub"), map[string]string{"d.txt": "delta"})
 
 	q := newFakeEnqueuer()
-	if err := Seed(context.Background(), dir, q, quiet); err != nil {
+	if err := Seed(context.Background(), dir, "std", q, &fakeProjects{}, quiet); err != nil {
 		t.Fatal(err)
 	}
 	if got := q.names(); !slices.Equal(got, []string{"a.txt", "b.md"}) {
@@ -107,10 +132,10 @@ func TestSeedCountsUnchangedFiles(t *testing.T) {
 	q.fail["d.txt"] = true
 
 	var buf bytes.Buffer
-	if err := Seed(context.Background(), dir, q, slog.New(slog.NewJSONHandler(&buf, nil))); err != nil {
+	if err := Seed(context.Background(), dir, "std", q, &fakeProjects{}, slog.New(slog.NewJSONHandler(&buf, nil))); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"msg":"seeded"`, `"queued":1`, `"unchanged":2`, `"failed":1`} {
+	for _, want := range []string{`"msg":"seeded"`, `"project":"std"`, `"queued":1`, `"unchanged":2`, `"failed":1`} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("log has no %s:\n%s", want, buf.String())
 		}
@@ -123,11 +148,55 @@ func TestSeedContinuesAfterAFailedFile(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"a.txt": "alpha", "b.txt": "beta", "c.txt": "gamma"})
 	q := newFakeEnqueuer()
 	q.fail["b.txt"] = true
-	if err := Seed(context.Background(), dir, q, quiet); err != nil {
+	if err := Seed(context.Background(), dir, "std", q, &fakeProjects{}, quiet); err != nil {
 		t.Fatal(err)
 	}
 	if got := q.names(); !slices.Equal(got, []string{"a.txt", "c.txt"}) {
 		t.Fatalf("enqueued %v, want [a.txt c.txt]", got)
+	}
+}
+
+// The seed's project is exactly the seeded files: a file removed from the
+// seed folder leaves the project at the next start. A project that
+// already exists (every restart) is fine.
+func TestSeedSetsProjectToSeededFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a.txt": "alpha", "b.md": "beta", "c.pdf": "x"})
+	q := newFakeEnqueuer()
+	q.unchanged["a.txt"] = true
+	p := &fakeProjects{exists: true}
+	if err := Seed(context.Background(), dir, "std", q, p, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.created, []string{"std"}) {
+		t.Errorf("Create calls = %v, want [std]", p.created)
+	}
+	if got, want := p.set["std"], []string{"a.txt", "b.md"}; !slices.Equal(got, want) {
+		t.Errorf("std set to %v, want %v", got, want)
+	}
+}
+
+// After a failed file, the seeded names are not the whole folder: setting
+// them would drop the failed file from the project until the next start.
+// The old set stays, and the next start tries again.
+func TestSeedKeepsProjectWhenAFileFails(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a.txt": "alpha", "b.txt": "beta"})
+	q := newFakeEnqueuer()
+	q.fail["b.txt"] = true
+	p := &fakeProjects{}
+	var buf bytes.Buffer
+	if err := Seed(context.Background(), dir, "std", q, p, slog.New(slog.NewJSONHandler(&buf, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if p.set != nil {
+		t.Errorf("SetSources called with %v after a failed file", p.set)
+	}
+	warned := slices.ContainsFunc(strings.Split(buf.String(), "\n"), func(line string) bool {
+		return strings.Contains(line, `"level":"WARN"`) && strings.Contains(line, `"failed":1`)
+	})
+	if !warned {
+		t.Errorf("no warning line with the failed count:\n%s", buf.String())
 	}
 }
 

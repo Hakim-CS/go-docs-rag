@@ -220,13 +220,6 @@ func schemeErr(counts map[string]int, want string) error {
 	return fmt.Errorf("index has %s, but this run embeds as %q; re-ingest the documents", strings.Join(other, ", "), want)
 }
 
-// Reset deletes every row. Used by the eval harness, which owns its
-// database; never called by the app.
-func (s *Store) Reset(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `TRUNCATE documents`)
-	return err
-}
-
 // Ping acquires a pooled connection and round-trips to the server.
 func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)

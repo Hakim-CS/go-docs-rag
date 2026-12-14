@@ -12,6 +12,7 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/ingest"
 	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/Hakim-CS/go-docs-rag/rag"
 	"github.com/Hakim-CS/go-docs-rag/vector"
 	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
@@ -129,7 +130,7 @@ func Run(parent context.Context, cfg config.Config) error {
 
 		if cfg.SeedDir != "" {
 			wg.Go(func() {
-				if err := ingest.Seed(ctx, cfg.SeedDir, queue, logger); err != nil && ctx.Err() == nil {
+				if err := ingest.Seed(ctx, cfg.SeedDir, cfg.SeedProject, queue, projects.New(pool), logger); err != nil && ctx.Err() == nil {
 					logger.Error("seeding stopped", "dir", cfg.SeedDir, "err", err)
 				}
 			})

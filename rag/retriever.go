@@ -42,13 +42,15 @@ type SearchResult struct {
 }
 
 type Retriever struct {
-	embedder llm.Embedder
-	store    vector.Store
-	rewriter *Rewriter
-	topK     int
-	minScore float64
-	reranker *Reranker
-	fetch    int // hits requested from the store
+	embedder   llm.Embedder
+	store      vector.Store
+	rewriter   *Rewriter
+	topK       int
+	minScore   float64
+	reranker   *Reranker
+	candidates int    // hits the reranker sees
+	fetch      int    // hits requested from the store
+	project    string // "" searches every chunk
 }
 
 func New(embedder llm.Embedder, store vector.Store, opts Options) *Retriever {
@@ -56,19 +58,37 @@ func New(embedder llm.Embedder, store vector.Store, opts Options) *Retriever {
 	if topK <= 0 {
 		topK = defaultTopK
 	}
-	fetch := topK
-	if opts.Reranker != nil {
-		fetch = max(topK, cmp.Or(opts.Candidates, defaultCandidates))
+	r := &Retriever{
+		embedder:   embedder,
+		store:      store,
+		rewriter:   opts.Rewriter,
+		topK:       topK,
+		minScore:   opts.MinScore,
+		reranker:   opts.Reranker,
+		candidates: cmp.Or(opts.Candidates, defaultCandidates),
 	}
-	return &Retriever{
-		embedder: embedder,
-		store:    store,
-		rewriter: opts.Rewriter,
-		topK:     topK,
-		minScore: opts.MinScore,
-		reranker: opts.Reranker,
-		fetch:    fetch,
+	r.fetch = r.fetchFor(topK)
+	return r
+}
+
+func (r *Retriever) fetchFor(topK int) int {
+	if r.reranker != nil {
+		return max(topK, r.candidates)
 	}
+	return topK
+}
+
+// WithScope returns a copy that searches only project's sources ("" means
+// every chunk) and returns topK hits (topK <= 0 keeps the current value).
+// The receiver is unchanged, so one retriever can serve many projects.
+func (r *Retriever) WithScope(project string, topK int) *Retriever {
+	c := *r
+	c.project = project
+	if topK > 0 {
+		c.topK = topK
+		c.fetch = c.fetchFor(topK)
+	}
+	return &c
 }
 
 // Retrieve returns formatted context for the latest user turn, or ""
@@ -94,7 +114,7 @@ func (r *Retriever) Search(ctx context.Context, history []llm.Message) ([]Search
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
 
-	hits, err := r.store.Query(ctx, vec, r.fetch, "")
+	hits, err := r.store.Query(ctx, vec, r.fetch, r.project)
 	if err != nil {
 		return nil, fmt.Errorf("vector query: %w", err)
 	}
