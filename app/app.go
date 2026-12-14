@@ -1,6 +1,6 @@
 // Package app wires the components together and owns their lifecycle:
-// LLM clients, the vector store, the ingest watcher, the web server and
-// the foreground REPL.
+// LLM clients, the vector store, the index workers, the ingest watcher,
+// the web server and the foreground REPL.
 package app
 
 import (
@@ -26,34 +26,65 @@ import (
 )
 
 // Run starts the background services and blocks on the foreground one:
-// the REPL, or in serve mode the web server. When that exits (or ctx is
-// cancelled) everything is shut down before Run returns.
+// the REPL, or in serve mode the web server. In worker mode only the
+// index workers and the metrics server run, until ctx is cancelled. When
+// the foreground exits (or ctx is cancelled) everything is shut down
+// before Run returns.
 func Run(parent context.Context, cfg config.Config) error {
 	// JSON on stderr: one record per line for a log collector, and apart
 	// from the chat on stdout.
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.SlogLevel()}))
 
 	ctx, cancel := context.WithCancel(parent)
-	// close the database and finish the thread
-	defer cancel()
 
 	client := llm.New(cfg)
 	embedder := llm.NewEmbedder(cfg)
+	var wg sync.WaitGroup
+	var pool *pgxpool.Pool
+	// On every return: stop the goroutines, wait for them (a worker may
+	// still be writing a finished job), and only then close the pool.
+	defer func() {
+		cancel()
+		wg.Wait()
+		if pool != nil {
+			pool.Close()
+		}
+	}()
 
-	// Without a database the app still chats, just without retrieval.
-	pool, err := openDatabase(ctx, cfg)
-	if err != nil {
-		logger.Error("vector store disabled, chat works without retrieval", "err", err)
+	// One registry for every metric of the process; nil when METRICS_ADDR
+	// is unset. It is typed as an interface only when set: a nil
+	// *prometheus.Registry in a Registerer would not be nil.
+	var reg *prometheus.Registry
+	var metrics prometheus.Registerer
+	if cfg.MetricsAddr != "" {
+		reg = prometheus.NewRegistry()
+		reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+		metrics = reg
+		wg.Go(func() {
+			if err := web.RunMetrics(ctx, cfg.MetricsAddr, reg, logger); err != nil && ctx.Err() == nil {
+				logger.Error("metrics server stopped", "err", err)
+			}
+		})
+		logger.Info("metrics ready", "url", "http://"+cfg.MetricsAddr+"/metrics")
 	}
 
-	var wg sync.WaitGroup
+	// Without a database the app still chats, just without retrieval. A
+	// worker has nothing to do without one: it exits, so its supervisor
+	// restarts it.
+	var err error
+	pool, err = openDatabase(ctx, cfg)
+	if err != nil {
+		if cfg.Mode == config.ModeWorker {
+			return fmt.Errorf("worker mode: %w", err)
+		}
+		logger.Error("vector store disabled, chat works without retrieval", "err", err)
+	}
 	var retriever *rag.Retriever
 	// An interface holding a nil *pgvector.Store would not be nil, so
 	// store is only set when there is a pool.
 	var store vector.Store
 	var sources web.SourceQueue // same reason as store
 	if pool != nil {
-		defer pool.Close()
 		pg := pgvector.New(pool)
 		store = pg
 		logger.Info("vector store ready")
@@ -67,11 +98,26 @@ func Run(parent context.Context, cfg config.Config) error {
 		// when its lease runs out.
 		queue := jobs.NewQueue(pool, embedder.Scheme())
 		sources = queue
+		var jobMetrics *ingest.WorkerMetrics
+		if reg != nil {
+			reg.MustRegister(db.NewPoolCollector(pool), jobs.NewCollector(pool))
+			if jobMetrics, err = ingest.NewWorkerMetrics(reg); err != nil {
+				return err
+			}
+		}
 		for range cfg.IndexWorkers {
-			w := ingest.NewWorker(queue, embedder, logger)
+			w := ingest.NewWorker(queue, embedder, logger, jobMetrics)
 			wg.Go(func() { w.Run(ctx) })
 		}
 		logger.Info("index workers started", "workers", cfg.IndexWorkers)
+
+		// A worker replica stops here: the API replica watches, seeds and
+		// serves.
+		if cfg.Mode == config.ModeWorker {
+			logger.Info("worker mode: no web server, watcher or seed")
+			<-ctx.Done()
+			return nil
+		}
 
 		wg.Go(func() {
 			opts := ingest.Options{SourceDir: cfg.IngestDir, ProcessedDir: cfg.ProcessedDir}
@@ -93,22 +139,6 @@ func Run(parent context.Context, cfg config.Config) error {
 			MinScore: cfg.MinScore,
 			Rewriter: rag.NewRewriter(client),
 		})
-	}
-
-	// One registry for every metric of the process; nil when METRICS_ADDR
-	// is unset. It is typed as an interface only when set: a nil
-	// *prometheus.Registry in a Registerer would not be nil.
-	var metrics prometheus.Registerer
-	if cfg.MetricsAddr != "" {
-		reg := prometheus.NewRegistry()
-		reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-		metrics = reg
-		wg.Go(func() {
-			if err := web.RunMetrics(ctx, cfg.MetricsAddr, reg, logger); err != nil && ctx.Err() == nil {
-				logger.Error("metrics server stopped", "err", err)
-			}
-		})
-		logger.Info("metrics ready", "url", "http://"+cfg.MetricsAddr+"/metrics")
 	}
 
 	srv, err := web.New(client, embedder, retriever, web.Options{
