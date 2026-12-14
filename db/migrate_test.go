@@ -3,7 +3,10 @@ package db
 import (
 	"context"
 	"io/fs"
+	"maps"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -338,5 +341,79 @@ func TestMigrateRejectsDifferentEmbeddingDim(t *testing.T) {
 	err := Migrate(ctx, conn, Params{EmbeddingDim: 4})
 	if err == nil || !strings.Contains(err.Error(), "vector(3)") || !strings.Contains(err.Error(), "4") {
 		t.Fatalf("err = %v, want one naming vector(3) and 4", err)
+	}
+}
+
+// migrationsUpTo is the embedded migrations 1..last, so a test can stop a
+// database at an older version, add rows the old code would write, and
+// then upgrade it.
+func migrationsUpTo(t *testing.T, last int) fstest.MapFS {
+	t.Helper()
+	names, err := fs.Glob(embedded, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys := fstest.MapFS{}
+	for _, name := range names {
+		base := path.Base(name)
+		if v, _ := strconv.Atoi(base[:4]); v > last {
+			continue
+		}
+		data, err := fs.ReadFile(embedded, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fsys[base] = &fstest.MapFile{Data: data}
+	}
+	return fsys
+}
+
+// Chunks written before chunks knew their source get linked to it by name,
+// so project search finds them without re-embedding. An image chunk added
+// after migration 2 has no sources row (images are indexed without the
+// queue) and stays unlinked, like a chunk with no source at all.
+func TestMigrationLinksExistingChunksToSources(t *testing.T) {
+	dsn := dbtest.Fresh(t)
+	conn := connect(t, dsn)
+	ctx := context.Background()
+	chunk := func(id, meta string) string {
+		return `INSERT INTO documents (id, content, metadata, embedding)
+			VALUES ('` + id + `', 'c', '` + meta + `', '[1,2,3]')`
+	}
+	dbtest.Exec(t, dsn, append(slices.Clone(dbtest.PreMigrationSchema),
+		chunk("a.txt#0", `{"source":"a.txt"}`),
+		chunk("a.txt#1", `{"source":"a.txt"}`),
+		chunk("b.txt#0", `{"source":"b.txt"}`),
+		chunk("orphan#0", `{}`),
+	)...)
+	if err := migrate(ctx, conn, migrationsUpTo(t, 2), Params{EmbeddingDim: 3}); err != nil {
+		t.Fatal(err)
+	}
+	dbtest.Exec(t, dsn, chunk("img.png#0", `{"source":"img.png","type":"image"}`))
+
+	if err := Migrate(ctx, conn, Params{EmbeddingDim: 3}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := conn.Query(ctx, `
+		SELECT d.id, coalesce(s.name, '')
+		FROM documents d LEFT JOIN sources s ON s.id = d.source_id
+		ORDER BY d.id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for rows.Next() {
+		var id, source string
+		if err := rows.Scan(&id, &source); err != nil {
+			t.Fatal(err)
+		}
+		got[id] = source
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a.txt#0": "a.txt", "a.txt#1": "a.txt", "b.txt#0": "b.txt", "orphan#0": "", "img.png#0": ""}
+	if !maps.Equal(got, want) {
+		t.Fatalf("chunk → linked source = %v, want %v", got, want)
 	}
 }

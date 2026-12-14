@@ -34,7 +34,7 @@ func TestQueuedTextBecomesSearchable(t *testing.T) {
 		st, err := q.Status(ctx, "a.txt")
 		return err == nil && st.Status == "indexed"
 	})
-	hits, err := pgvector.New(pool).Query(ctx, []float32{1, 0, 0}, 1)
+	hits, err := pgvector.New(pool).Query(ctx, []float32{1, 0, 0}, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -94,7 +94,7 @@ func (r *Retriever) Search(ctx context.Context, history []llm.Message) ([]Search
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
 
-	hits, err := r.store.Query(ctx, vec, r.fetch)
+	hits, err := r.store.Query(ctx, vec, r.fetch, "")
 	if err != nil {
 		return nil, fmt.Errorf("vector query: %w", err)
 	}

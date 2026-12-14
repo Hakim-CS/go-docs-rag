@@ -178,7 +178,7 @@ func TestQueryExactReturnsTrueNearestNeighbours(t *testing.T) {
 	query := make([]float32, testDim)
 	query[0] = 1
 
-	got, err := s.QueryExact(ctx, query, 5)
+	got, err := s.QueryExact(ctx, query, 5, "")
 	if err != nil {
 		t.Fatal(err)
 	}

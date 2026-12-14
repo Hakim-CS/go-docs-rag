@@ -501,11 +501,11 @@ func indexAgreement(ctx context.Context, store *pgvector.Store, embedder llm.Emb
 		if err != nil {
 			return 0, fmt.Errorf("%q: %w", c.Question, err)
 		}
-		got, err := store.Query(ctx, vec, k)
+		got, err := store.Query(ctx, vec, k, "")
 		if err != nil {
 			return 0, err
 		}
-		want, err := store.QueryExact(ctx, vec, k)
+		want, err := store.QueryExact(ctx, vec, k, "")
 		if err != nil {
 			return 0, err
 		}

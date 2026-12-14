@@ -265,7 +265,7 @@ func TestCompleteWritesChunksAndMarksIndexed(t *testing.T) {
 	if st.Status != "indexed" || st.Chunks != 1 || st.IndexedAt == nil || st.JobStatus != "done" {
 		t.Fatalf("Status = %+v, want indexed, 1 chunk, job done", st)
 	}
-	hits, err := pgvector.New(pool).Query(context.Background(), []float32{1, 0, 0}, 1)
+	hits, err := pgvector.New(pool).Query(context.Background(), []float32{1, 0, 0}, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}

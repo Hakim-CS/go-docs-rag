@@ -19,7 +19,7 @@ func (stubEmbedder) Scheme() string                                        { ret
 type stubStore struct{ hits []vector.Result }
 
 func (stubStore) ReplaceSource(context.Context, string, []vector.Document) error { return nil }
-func (s stubStore) Query(context.Context, []float32, int) ([]vector.Result, error) {
+func (s stubStore) Query(context.Context, []float32, int, string) ([]vector.Result, error) {
 	return s.hits, nil
 }
 func (stubStore) Ping(context.Context) error { return nil }

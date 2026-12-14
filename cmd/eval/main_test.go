@@ -172,7 +172,7 @@ func (stubEmbedder) Scheme() string { return "stub" }
 type stubStore struct{ hits [][]vector.Result }
 
 func (stubStore) ReplaceSource(context.Context, string, []vector.Document) error { return nil }
-func (s stubStore) Query(_ context.Context, vec []float32, _ int) ([]vector.Result, error) {
+func (s stubStore) Query(_ context.Context, vec []float32, _ int, _ string) ([]vector.Result, error) {
 	return s.hits[int(vec[0])], nil
 }
 func (stubStore) Ping(context.Context) error { return nil }

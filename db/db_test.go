@@ -10,8 +10,8 @@ import (
 	"github.com/pgvector/pgvector-go"
 )
 
-// Every pooled connection gets the vector type and the wider HNSW search,
-// not just the first one: AfterConnect runs per connection.
+// Every pooled connection gets the vector type, the wider HNSW search and
+// iterative scans, not just the first one: AfterConnect runs per connection.
 func TestOpenConfiguresEveryConnection(t *testing.T) {
 	ctx := context.Background()
 	pool, err := Open(ctx, dbtest.Fresh(t), 3)
@@ -40,6 +40,13 @@ func TestOpenConfiguresEveryConnection(t *testing.T) {
 		}
 		if want := strconv.Itoa(efSearch); ef != want {
 			t.Errorf("hnsw.ef_search = %s, want %s", ef, want)
+		}
+		var scan string
+		if err := c.QueryRow(ctx, `SHOW hnsw.iterative_scan`).Scan(&scan); err != nil {
+			t.Fatal(err)
+		}
+		if scan != iterativeScan {
+			t.Errorf("hnsw.iterative_scan = %s, want %s", scan, iterativeScan)
 		}
 		var v pgvector.Vector
 		if err := c.QueryRow(ctx, `SELECT '[1,2,3]'::vector`).Scan(&v); err != nil {
