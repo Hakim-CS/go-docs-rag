@@ -98,7 +98,7 @@ The first start downloads the Ollama image and two models (gemma3 3.4 GB, nomic-
 To index with more processes, run the API with `INDEX_WORKERS=0` and the same image with `-worker` as extra replicas ([how](docs/reference.md#scaling-indexing)).
 
 - If a local Postgres already uses port 5432, set `POSTGRES_PORT` in `.env`.
-- The page shows no upload buttons in Docker: uploads need `UPLOAD_API_KEY` and `curl` ([reference](docs/reference.md)).
+- In Docker the chat needs no key: `PUBLIC_READ` is on, and the port is published on 127.0.0.1 only. Uploads and the admin API need a key, so the page shows no upload buttons. Create one with `docker compose exec app /app/rag admin create-key -name me -scope admin`; it prints the key once ([access rules](docs/reference.md#api-keys)).
 - `docker compose down` stops everything and keeps the data. `docker compose down -v` also deletes the database and the models.
 
 ### With Go and a local Ollama
@@ -145,7 +145,7 @@ All flags are in [docs/eval.md](docs/eval.md#running-it). Configuration, the HTT
 
 - **The eval scores retrieval, not answers.** There is no answer-level eval yet, and declaration chunks are small (median 297 bytes), so each excerpt gives the model less context.
 - **The client owns the conversation history.** The server rejects client-sent `system` messages, but a client can still forge `assistant` turns. Server-side sessions would close this.
-- **Uploaded documents are retrieved into the prompt**, so anyone allowed to upload can attempt indirect prompt injection. Uploads need `UPLOAD_API_KEY` or a loopback bind, and they are stored under their own `upload/` source, so they can't replace a corpus document. The regex filter in `web/injection.go` is a tripwire, not a security boundary.
+- **Uploaded documents are retrieved into the prompt**, so anyone allowed to upload can attempt indirect prompt injection. Uploads need a write key or a loopback bind, and they are stored under their own `upload/` source, so they can't replace a corpus document. The regex filter in `web/injection.go` is a tripwire, not a security boundary.
 - **Abstention is measured on only 30 questions**, and the CI gate allows two questions of noise there. A gate on the separation AUC would be sharper ([details](docs/eval.md#the-ci-gate)).
 - Only `go doc` text is split on declarations; other documents use byte windows, and the overlap start isn't snapped to a word boundary. Conversation history is in memory only.
 

@@ -18,9 +18,9 @@
 | `HTTP_ADDR` | Web server address (default `127.0.0.1:8080`). |
 | `RAG_MODE` | `repl` (default): terminal chat plus the web server and watcher. `serve`: only the web server and watcher, until SIGINT or SIGTERM; the process exits with an error if the server cannot listen. The `-serve` flag does the same. `worker`: only the index workers and, with `METRICS_ADDR`, the metrics server: no web server, watcher, seed or REPL. It needs `DATABASE_URL` and `INDEX_WORKERS` of 1 or more, and exits with an error if the database can't be opened. The `-worker` flag does the same (with `-serve` it is a usage error). See [Scaling indexing](#scaling-indexing). |
 | `VISION_MODEL` | Optional model for `/api/caption`. |
-| `UPLOAD_API_KEY` | When set, `/api/upload`, `/api/upload/image` and `/api/caption` require `Authorization: Bearer <key>` (401 otherwise). When empty, those routes work only if `HTTP_ADDR` is a loopback address (`127.0.0.1`, `localhost`) and return 503 on any other bind. The chat page never sends the key, so it shows its upload buttons only when they work: a database is configured, no key is set and the bind is loopback (the image button also needs `IMAGES_DIR`). Otherwise upload with `curl` (below). |
+| `PUBLIC_READ` | `true` (or `1`) opens the read routes (chat, source status, images) to requests without a key on a non-loopback bind. Anything else, a typo included, keeps them closed. Write and admin routes always need a key there. Default off; the compose file turns it on (see [API keys](#api-keys)). |
 | `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). The query rewrite has its own 15 s limit and then falls back to the last user message. |
-| `RATE_LIMIT_PER_MIN` | Requests per minute per client IP, counted across the chat and upload routes together (default 30; 429 when exceeded). The key is the TCP peer address, so behind a reverse proxy all clients share one budget. |
+| `RATE_LIMIT_PER_MIN` | Requests per minute over every `/api` and `/v1` route together (default 30; 429 when exceeded), counted per key when a valid key is sent and per client IP otherwise. The IP is the TCP peer address, so behind a reverse proxy all requests without a key share the proxy's budget. |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
 | `METRICS_ADDR` | Address of a second listener that serves only `/metrics` (Prometheus format), for example `127.0.0.1:9090`. Must use another port than `HTTP_ADDR`. Default empty (off). The compose file sets `0.0.0.0:9090` without publishing it. See [Metrics](#metrics). |
 | `INDEX_WORKERS` | Index jobs this process runs at once (default 1). Each worker chunks and embeds one source at a time; with a CPU embedding model more workers mostly compete for the same cores. `0` runs no workers in this process: set it on the API process when `worker` replicas do the indexing. See [Database](#database). |
@@ -67,7 +67,7 @@ The app writes JSON to stderr, one record per line (stdout is left to the termin
 - `info`: normal work: one access line per request, startup, indexing (one line per index job, with `job_id`, `source`, `attempt`, `chunks`, `duration_ms` and `result`; never the text).
 - `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds.
 
-Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`. It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
+Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`, and `key_id` when the request authenticated with a key (its ID; never the key or its prefix). It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
 
 ## Metrics
 
@@ -109,7 +109,40 @@ KEY=$(rag admin create-key -name ci -scope write)
 
 Only the key goes to stdout; a note with its ID, prefix and scope goes to stderr. The key is shown this once. A missing `-name`, a scope other than `read`, `write` or `admin`, or a missing `DATABASE_URL` exits 2 before connecting; a database error exits 1. Names are 1 to 64 bytes of UTF-8 without control characters. A key that is revoked or unknown is refused the same way, so a client can't tell the two apart. `last_used_at` is written at most once a minute per key.
 
-The HTTP routes don't check these keys yet; `UPLOAD_API_KEY` still guards the upload routes.
+### Access rules
+
+| Scope needed | Routes |
+| --- | --- |
+| none | `/healthz`, `/readyz`, `/chat` (the page) |
+| `read` | `POST /api/chat/stream`, `GET /v1/sources/*`, `GET /images/*` |
+| `write` | `POST /api/upload`, `POST /api/upload/image`, `POST /api/caption` |
+| `admin` | `POST /v1/projects`, `GET /v1/keys`, `POST /v1/keys`, `DELETE /v1/keys/{id}` |
+
+- **A key that is sent is always checked.** If `Authorization: Bearer <key>` names a key that is unknown or revoked, the answer is 401 on every bind, so a wrong key is never quietly treated as no key. A key anywhere else (the query string, another header) is ignored: URLs end up in logs and browser history. If the database can't be reached, the check fails with 500, never 401. Without a database there are no keys, and the header is ignored.
+- **Loopback bind** (`HTTP_ADDR` on `127.0.0.1`, `::1` or `localhost`): every route is open, for local use.
+- **Any other bind:** each route needs a key with its scope. No key is 401 with `WWW-Authenticate: Bearer`; a key with too small a scope is 403. `PUBLIC_READ` opens the read routes; write and admin routes always need a key.
+- At startup the app logs one line, `http access`, with `keys_required` (false on loopback) and `public_read`. **A reverse proxy on the same host that forwards to a loopback bind makes every route open** to whoever reaches the proxy: bind the app to a non-loopback address and use keys instead.
+- `UPLOAD_API_KEY` is gone. If it is still set, the app logs a warning and ignores it; uploads on a public bind need a write key.
+- The chat page never sends a key. It shows its upload buttons only on a loopback bind, and when reads need a key it says so and disables the input.
+
+### Admin API
+
+Every route needs an `admin` key (or a loopback bind). Bodies are JSON (`Content-Type: application/json`, otherwise 415), at most 1 MB (413), with no unknown fields (400). Creating or revoking a key and creating a project each log one line.
+
+| Method | Endpoint | Answer |
+| --- | --- | --- |
+| `POST` | `/v1/keys` `{"name", "scope"}` | 201 `{"id", "name", "scope", "prefix", "key"}`. The only answer that carries the key. Bad name or scope: 400. |
+| `GET` | `/v1/keys` | 200 `{"keys": [{"id", "name", "scope", "prefix", "created_at", "last_used_at", "revoked_at"}]}`, newest first, revoked keys too. |
+| `DELETE` | `/v1/keys/{id}` | 204, also for a key already revoked; 404 for an unknown id. Keys are not cached, so the next request with a revoked key gets 401. |
+| `POST` | `/v1/projects` `{"name"}` | 201 `{"name"}`; 409 if it exists; 400 for an invalid name. |
+
+```sh
+ADMIN=$(rag admin create-key -name me -scope admin)
+curl -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"name":"ci","scope":"write"}' http://127.0.0.1:8080/v1/keys
+# {"id":2,"name":"ci","scope":"write","prefix":"gdr_Xq3v9KpL","key":"gdr_..."}
+curl -X DELETE -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8080/v1/keys/2
+```
 
 ## HTTP API
 
@@ -125,10 +158,10 @@ The HTTP routes don't check these keys yet; `UPLOAD_API_KEY` still guards the up
 | `GET` | `/healthz` | Liveness: the process is up. |
 | `GET` | `/readyz` | Readiness: 200 when the vector store answers a ping within 2 s, 503 otherwise. |
 
-Every response carries an `X-Request-Id` header (see [Logs](#logs)). The upload and caption routes need the key described under `UPLOAD_API_KEY`. The chat, upload and source status routes are rate-limited per client IP. Error responses carry a generic message; the details go to the server log.
+Every response carries an `X-Request-Id` header (see [Logs](#logs)). Each route needs a key with its scope on a non-loopback bind (see [Access rules](#access-rules)); the admin routes are under [Admin API](#admin-api). Every `/api` and `/v1` route shares one rate limit (`RATE_LIMIT_PER_MIN`). Error responses carry a generic message; the details go to the server log.
 
 ```sh
-curl -H "Authorization: Bearer $UPLOAD_API_KEY" -F file=@notes.md http://127.0.0.1:8080/api/upload
+curl -H "Authorization: Bearer $WRITE_KEY" -F file=@notes.md http://127.0.0.1:8080/api/upload
 # {"source":"upload/1765620000000000000-notes.md","job_id":3,"status":"queued","status_url":"/v1/sources/upload/1765620000000000000-notes.md"}
 curl http://127.0.0.1:8080/v1/sources/upload/1765620000000000000-notes.md
 ```
