@@ -84,7 +84,8 @@ type Options struct {
 	// Keys checks the keys sent as "Authorization: Bearer <key>" and backs
 	// the key admin routes; nil (no database) ignores the header.
 	Keys KeyStore
-	// Projects backs POST /v1/projects; nil (no database) answers 503.
+	// Projects backs POST /v1/projects and the project check of
+	// /v1/search; nil (no database) answers 503.
 	Projects ProjectStore
 	// PublicRead opens the read routes to requests without a key on a
 	// non-loopback bind.
@@ -192,6 +193,7 @@ func (s *Server) Routes() http.Handler {
 			}
 			r.With(read, s.injectionDefense).Post("/api/chat/stream", s.handleChatStream)
 			r.With(read).Get("/v1/sources/*", s.handleSourceStatus)
+			r.With(read).Get("/v1/search", s.handleSearch)
 
 			r.With(write, s.injectionDefense).Post("/api/upload", s.handleUpload)
 			if s.imagesDir != "" {

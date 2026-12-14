@@ -92,9 +92,20 @@ func (f *fakeKeys) Revoke(_ context.Context, id int64) error {
 }
 
 // fakeProjects is an in-memory ProjectStore with the real name rule.
+// Counts answers from counts for a project in names.
 type fakeProjects struct {
-	mu    sync.Mutex
-	names map[string]bool
+	mu     sync.Mutex
+	names  map[string]bool
+	counts map[string]projects.Counts
+}
+
+func (f *fakeProjects) Counts(_ context.Context, name string) (projects.Counts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.names[name] {
+		return projects.Counts{}, fmt.Errorf("count sources of %s: %w", name, projects.ErrNotFound)
+	}
+	return f.counts[name], nil
 }
 
 func (f *fakeProjects) Create(_ context.Context, name string) error {
@@ -154,8 +165,8 @@ func call(t *testing.T, h http.Handler, r *http.Request, key string) *httptest.R
 	return w
 }
 
-// guardedRoute is one route per scope, and the status its handler gives
-// when the guard lets the request through.
+// guardedRoute is a route with its scope, and the status its handler
+// gives when the guard lets the request through.
 type guardedRoute struct {
 	need keys.Scope
 	req  func(t *testing.T) *http.Request
@@ -165,6 +176,8 @@ type guardedRoute struct {
 func guardedRoutes() []guardedRoute {
 	return []guardedRoute{
 		{keys.Read, func(*testing.T) *http.Request { return httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil) }, http.StatusNotFound},
+		// No retriever in accessServer: the handler answers 503.
+		{keys.Read, func(*testing.T) *http.Request { return httptest.NewRequest(http.MethodGet, "/v1/search?q=x", nil) }, http.StatusServiceUnavailable},
 		{keys.Write, func(t *testing.T) *http.Request {
 			return multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
 		}, http.StatusAccepted},
@@ -175,7 +188,8 @@ func guardedRoutes() []guardedRoute {
 func TestAccessRules(t *testing.T) {
 	const pass = 0 // the handler ran
 	keyFor := map[string]string{"none": "", "read": readKey, "write": writeKey, "admin": adminKey, "bad": badKey}
-	// want[key] lists the answer for the read, write and admin route.
+	// want[key] lists the answer for a read, write and admin route.
+	column := map[keys.Scope]int{keys.Read: 0, keys.Write: 1, keys.Admin: 2}
 	everyOpen := map[string][3]int{"none": {}, "read": {}, "write": {}, "admin": {}, "bad": {401, 401, 401}}
 	cases := []struct {
 		addr       string
@@ -195,15 +209,16 @@ func TestAccessRules(t *testing.T) {
 		s, _ := accessServer(t, c.addr, c.publicRead, Options{})
 		h := s.Routes()
 		for keyName, want := range c.want {
-			for i, route := range guardedRoutes() {
-				w := call(t, h, route.req(t), keyFor[keyName])
-				expect := want[i]
+			for _, route := range guardedRoutes() {
+				req := route.req(t)
+				w := call(t, h, req, keyFor[keyName])
+				expect := want[column[route.need]]
 				if expect == pass {
 					expect = route.pass
 				}
 				if w.Code != expect {
-					t.Errorf("%s, public_read=%v, key %s, %s route: status %d, want %d (body %q)",
-						c.addr, c.publicRead, keyName, route.need, w.Code, expect, w.Body)
+					t.Errorf("%s, public_read=%v, key %s, %s route %s: status %d, want %d (body %q)",
+						c.addr, c.publicRead, keyName, route.need, req.URL.Path, w.Code, expect, w.Body)
 				}
 			}
 		}
@@ -223,6 +238,7 @@ func TestEveryRouteHasItsScope(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/chat/stream", keys.Read},
 		{http.MethodGet, "/v1/sources/x", keys.Read},
+		{http.MethodGet, "/v1/search?q=x", keys.Read},
 		{http.MethodGet, "/images/a.png", keys.Read},
 		{http.MethodPost, "/api/upload", keys.Write},
 		{http.MethodPost, "/api/upload/image", keys.Write},

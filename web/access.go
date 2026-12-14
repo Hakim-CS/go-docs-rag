@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Hakim-CS/go-docs-rag/keys"
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/go-chi/httprate"
 )
 
@@ -25,6 +26,7 @@ type KeyStore interface {
 // ProjectStore is the project store as the server uses it (projects.Store).
 type ProjectStore interface {
 	Create(ctx context.Context, name string) error
+	Counts(ctx context.Context, name string) (projects.Counts, error)
 }
 
 type keyCtxKey struct{}

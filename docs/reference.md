@@ -19,7 +19,7 @@
 | `RAG_MODE` | `repl` (default): terminal chat plus the web server and watcher. `serve`: only the web server and watcher, until SIGINT or SIGTERM; the process exits with an error if the server cannot listen. The `-serve` flag does the same. `worker`: only the index workers and, with `METRICS_ADDR`, the metrics server: no web server, watcher, seed or REPL. It needs `DATABASE_URL` and `INDEX_WORKERS` of 1 or more, and exits with an error if the database can't be opened. The `-worker` flag does the same (with `-serve` it is a usage error). See [Scaling indexing](#scaling-indexing). |
 | `VISION_MODEL` | Optional model for `/api/caption`. |
 | `PUBLIC_READ` | `true` (or `1`) opens the read routes (chat, source status, images) to requests without a key on a non-loopback bind. Anything else, a typo included, keeps them closed. Write and admin routes always need a key there. Default off; the compose file turns it on (see [API keys](#api-keys)). |
-| `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). The query rewrite has its own 15 s limit and then falls back to the last user message. |
+| `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). It also bounds one `/v1/search` request. The query rewrite has its own 15 s limit and then falls back to the last user message. |
 | `RATE_LIMIT_PER_MIN` | Requests per minute over every `/api` and `/v1` route together (default 30; 429 when exceeded), counted per key when a valid key is sent and per client IP otherwise. The IP is the TCP peer address, so behind a reverse proxy all requests without a key share the proxy's budget. |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
 | `METRICS_ADDR` | Address of a second listener that serves only `/metrics` (Prometheus format), for example `127.0.0.1:9090`. Must use another port than `HTTP_ADDR`. Default empty (off). The compose file sets `0.0.0.0:9090` without publishing it. See [Metrics](#metrics). |
@@ -64,8 +64,8 @@ The app writes JSON to stderr, one record per line (stdout is left to the termin
 
 - `error`: the server or a dependency failed (database, embedding or chat endpoint, a panic).
 - `warn`: a request was refused for a reason worth a look (the injection filter, an unreadable body), or something degraded (a mismatched embedding scheme).
-- `info`: normal work: one access line per request, startup, indexing (one line per index job, with `job_id`, `source`, `attempt`, `chunks`, `duration_ms` and `result`; never the text).
-- `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds.
+- `info`: normal work: one access line per request, startup, indexing (one line per index job, with `job_id`, `source`, `attempt`, `chunks`, `duration_ms` and `result`; never the text), and one `search` line per `/v1/search` with `query_len`, `project`, `k`, `hits` and `refused` (never the query: it can name private code).
+- `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds, and the text of each search query (`search query`).
 
 Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`, and `key_id` when the request authenticated with a key (its ID; never the key or its prefix). It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
 
@@ -114,7 +114,7 @@ Only the key goes to stdout; a note with its ID, prefix and scope goes to stderr
 | Scope needed | Routes |
 | --- | --- |
 | none | `/healthz`, `/readyz`, `/chat` (the page) |
-| `read` | `POST /api/chat/stream`, `GET /v1/sources/*`, `GET /images/*` |
+| `read` | `POST /api/chat/stream`, `GET /v1/search`, `GET /v1/sources/*`, `GET /images/*` |
 | `write` | `POST /api/upload`, `POST /api/upload/image`, `POST /api/caption` |
 | `admin` | `POST /v1/projects`, `GET /v1/keys`, `POST /v1/keys`, `DELETE /v1/keys/{id}` |
 
@@ -151,6 +151,7 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8080/v1/keys/2
 | `GET` | `/chat` | Browser chat UI. |
 | `POST` | `/api/chat/stream` | `{"messages":[...]}` → SSE `delta` / `done` / `error` events. Only `user`/`assistant` roles are accepted. Requires `Content-Type: application/json` (415 otherwise) and a body of at most 1 MB (413). |
 | `POST` | `/api/upload` | Queue a `.txt` / `.md` file for indexing. It is stored as source `upload/<timestamp>-<name>`, so it never replaces a corpus document. Answers `202 {"source", "job_id", "status": "queued", "status_url"}`; follow `status_url` until `status` is `indexed` (or `failed`). Text that is blank or not UTF-8 gets 400; no database, 503. |
+| `GET` | `/v1/search?q=...&project=...&k=...` | Search without the chat model: `{"project", "refused", "not_indexed", "hits": [{"score", "source", "chunk_id", "text"}]}`, best hit first. `q` is required, at most 2048 bytes after trimming, valid UTF-8. `k` is 1 to 20 (default 5). `project` is optional (without it, search covers every chunk); an invalid name is 400, an unknown one 404. `refused` is true when even the best hit is below `RETRIEVAL_MIN_SCORE`; then `hits` is `[]`. `project` and `not_indexed` appear only with a project: `not_indexed` counts its sources that are queued or failed, so the results may be incomplete. Same retriever as the chat, and no chat-model call. No database: 503. |
 | `GET` | `/v1/sources/{name}` | A source's indexing state: `{"source", "status", "chunks", "indexed_at", "job_id", "job_status", "attempts"}`, or 404. `status` is `queued`, `indexed` or `failed`; the stored error stays in the server (it can name internal hosts). The name is the rest of the path, so `upload/...` names work; escape spaces and `%`. |
 | `POST` | `/api/upload/image` | Ingest an image by its description. |
 | `POST` | `/api/caption` | Caption an image (when `VISION_MODEL` is set). |
@@ -164,6 +165,8 @@ Every response carries an `X-Request-Id` header (see [Logs](#logs)). Each route 
 curl -H "Authorization: Bearer $WRITE_KEY" -F file=@notes.md http://127.0.0.1:8080/api/upload
 # {"source":"upload/1765620000000000000-notes.md","job_id":3,"status":"queued","status_url":"/v1/sources/upload/1765620000000000000-notes.md"}
 curl http://127.0.0.1:8080/v1/sources/upload/1765620000000000000-notes.md
+curl -H "Authorization: Bearer $READ_KEY" 'http://127.0.0.1:8080/v1/search?q=how+do+I+wrap+an+error&project=std&k=2'
+# {"project":"std","refused":false,"not_indexed":0,"hits":[{"score":0.73739284,"source":"errors.txt","chunk_id":"errors.txt#0","text":"package errors // import \"errors\"\nPackage errors implements functions to manipulate errors..."},...]}
 ```
 
 ## Tests
