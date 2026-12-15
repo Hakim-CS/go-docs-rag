@@ -3,7 +3,8 @@
 // (or RAG_MODE=serve) it runs only the web chat and the watcher, until
 // SIGINT or SIGTERM. With -worker (or RAG_MODE=worker) it runs only index
 // workers and metrics: a replica that scales indexing apart from the API.
-// "rag admin create-key" creates an API key (see admin.go).
+// "rag admin create-key" creates an API key (see admin.go), and "rag push"
+// sends a module's dependency docs to a server (see push.go).
 package main
 
 import (
@@ -22,7 +23,7 @@ func main() {
 	serve := flag.Bool("serve", false, "run the web server and watcher without the terminal chat")
 	worker := flag.Bool("worker", false, "run only index workers (and metrics): no web server, watcher or seed")
 	flag.Usage = func() {
-		fmt.Fprint(flag.CommandLine.Output(), "usage: rag [-serve | -worker]\n       rag admin create-key -name NAME -scope read|write|admin\n\n")
+		fmt.Fprint(flag.CommandLine.Output(), "usage: rag [-serve | -worker]\n       rag admin create-key -name NAME -scope read|write|admin\n       rag push [-url URL] [-project NAME] [-dir DIR] [-transitive]\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -38,8 +39,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if cmd == "admin" {
-		code := runAdmin(ctx, flag.Args()[1:], os.Stdout, os.Stderr)
+	if cmd != "" {
+		run := runAdmin
+		if cmd == "push" {
+			run = runPush
+		}
+		code := run(ctx, flag.Args()[1:], os.Stdout, os.Stderr)
 		stop()
 		os.Exit(code)
 	}
@@ -68,7 +73,7 @@ func subcommand(args []string, serve, worker bool) (string, error) {
 	if len(args) == 0 {
 		return "", nil
 	}
-	if args[0] != "admin" {
+	if args[0] != "admin" && args[0] != "push" {
 		return "", fmt.Errorf("unknown subcommand %q", args[0])
 	}
 	if serve || worker {

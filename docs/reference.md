@@ -173,7 +173,7 @@ curl -H "Authorization: Bearer $READ_KEY" 'http://127.0.0.1:8080/v1/search?q=how
 
 ### Pushing package docs
 
-A project's dependencies reach the server in two steps, both with a `write` key and JSON bodies (`Content-Type: application/json`, otherwise 415). An admin creates the project first ([Admin API](#admin-api)).
+[`rag push`](#rag-push) does this for a whole Go module; this is the API under it. A project's dependencies reach the server in two steps, both with a `write` key and JSON bodies (`Content-Type: application/json`, otherwise 415). An admin creates the project first ([Admin API](#admin-api)).
 
 1. `POST /v1/packages` with `{"module", "version", "package", "text"}`, once per package. `text` is the output of `go doc -all <package>`.
    - 202 `{"source", "job_id", "status": "queued", "status_url"}`, or 200 `{"source", "status": "indexed"}` when this text is already indexed, so pushing again is cheap.
@@ -197,6 +197,61 @@ curl -X PUT -H "Authorization: Bearer $WRITE_KEY" -H 'Content-Type: application/
 ```
 
 Pushed text is not written to disk and not scanned by the injection filter: docs are data, and a tokenizer's docs may contain `<|im_start|>`. Treat it as untrusted input (see [Known limitations](../README.md#known-limitations)).
+
+### rag push
+
+`rag push` sends the docs of a Go module's dependencies and makes them the project's whole set. It runs where the module builds (a developer's machine or CI) and needs the `go` command there, so the docs are those of the versions in `go.mod`, and private modules work without giving the server access to them.
+
+```sh
+export GODOCS_URL=https://docs.example.com GODOCS_KEY=gdr_...   # a write key; not needed for a loopback server
+rag push -project myapp
+# found 17, queued 15, unchanged 2, no API 0, failed 0; project myapp: 17 sources, 9 not indexed yet
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `-url` | The server. Default `GODOCS_URL`. |
+| `-project` | An existing project ([an admin creates it](#admin-api)). Default `GODOCS_PROJECT`. |
+| `-dir` | A folder in the module. Default `.`; the packages are the ones `./...` matches there. |
+| `-transitive` | Also push the dependencies of the dependencies, `internal` packages included. For this repo that is 116 packages instead of 17. |
+
+- **The key comes only from `GODOCS_KEY`.** There is no flag for it, so it stays out of the shell history and CI logs. Use an `https` URL for any server that is not local.
+- **What is pushed:** every package outside the standard library that the module's own packages or their tests import. `go list` picks the files for the current OS and build tags, so a package imported only on another OS is not seen. A package that exports nothing is skipped (`no API`).
+- **Versions** are those in `go.mod`. A module with a `replace` line is named by its docs instead (`replaced-` and 12 hex digits of their SHA-256), since the version in `go.mod` is not the code that is built.
+- **All or nothing for the project.** If a package fails, the others are still pushed, but the project keeps its last set and the exit code is 1. A folder without Go packages is an error too, not an empty project.
+- **One module per project:** a push replaces the whole set, so two modules pushing to the same project would undo each other.
+- **Pushing again is cheap:** `unchanged` packages are already indexed. One that still waits for a worker counts as `queued` again, but gets no second job.
+- **Rate limit:** on 429 the command says so, waits as long as `Retry-After` asks (at most 2 minutes) and tries again, up to 5 times per request. With the default `RATE_LIMIT_PER_MIN` of 30, a first push of more than 29 packages takes over a minute.
+- Exit codes: 0 done, 1 the project was not changed, 2 wrong arguments.
+
+To push on every change to `main` with GitHub Actions:
+
+```yaml
+name: Push docs
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:           # a newer push replaces an older one that is still running
+  group: push-docs
+  cancel-in-progress: true
+jobs:
+  push-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run github.com/Hakim-CS/go-docs-rag/cmd/rag@<commit> push -project myapp
+        env:
+          GODOCS_URL: ${{ vars.GODOCS_URL }}
+          GODOCS_KEY: ${{ secrets.GODOCS_KEY }}
+          GOTOOLCHAIN: auto   # lets go fetch the Go version this tool needs, if go.mod has an older one
+```
+
+Replace `<commit>` with a full commit hash of this repository: the step holds a key, so it should run code that can't change. If the module has private dependencies, the job needs `GOPRIVATE` and git credentials, as it does for `go build`.
 
 ## Tests
 
