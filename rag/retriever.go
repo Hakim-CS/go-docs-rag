@@ -39,6 +39,8 @@ type SearchResult struct {
 	Content   string
 	ImagePath string
 	Score     float64
+	// The Go package the chunk documents; empty unless it was pushed as one.
+	Module, Version, Package string
 }
 
 type Retriever struct {
@@ -133,6 +135,9 @@ func (r *Retriever) Search(ctx context.Context, history []llm.Message) ([]Search
 			Source:  h.Metadata["source"],
 			Content: h.Content,
 			Score:   float64(h.Score),
+			Module:  h.Metadata["module"],
+			Version: h.Metadata["version"],
+			Package: h.Metadata["package"],
 		}
 		if h.Metadata["type"] == "image" {
 			res.ImagePath = h.Metadata["image_path"]

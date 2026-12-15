@@ -464,3 +464,38 @@ func TestIndexNextReportsWhatItDidNotWrite(t *testing.T) {
 		t.Errorf("completed %v after a failed embedding, want nothing written", embedFails.completed)
 	}
 }
+
+// Both ways to run a job record the package on its chunks; a file's
+// chunks have none of the three keys.
+func TestWorkerAddsPackageMetadata(t *testing.T) {
+	pkg := jobs.Package{Module: "example.com/m", Version: "v1.2.3", Path: "example.com/m/sub"}
+	pkgJob := func(id int64) *jobs.Job {
+		j := testJob(id, pkg.Name(), "package sub")
+		j.Pkg = pkg
+		return j
+	}
+	worked := newFakeQueue(pkgJob(1), testJob(2, "a.txt", "hello"))
+	start(t, newTestWorker(worked, quickEmbed, nil))
+	waitFor(t, "both jobs", func() bool { c, _ := worked.outcome(); return c == 2 })
+	direct := newFakeQueue(pkgJob(1))
+	if _, err := IndexNext(context.Background(), direct, quickEmbed); err != nil {
+		t.Fatal(err)
+	}
+
+	worked.mu.Lock()
+	defer worked.mu.Unlock()
+	for how, docs := range map[string][]vector.Document{"Worker": worked.completed[1], "IndexNext": direct.completed[1]} {
+		if len(docs) != 1 {
+			t.Fatalf("%s: %d chunks, want 1", how, len(docs))
+		}
+		m := docs[0].Metadata
+		if m["module"] != pkg.Module || m["version"] != pkg.Version || m["package"] != pkg.Path || m["source"] != pkg.Name() {
+			t.Errorf("%s: metadata = %v, want the package's fields", how, m)
+		}
+	}
+	for _, key := range []string{"module", "version", "package"} {
+		if v, ok := worked.completed[2][0].Metadata[key]; ok {
+			t.Errorf("a file's chunk has %s = %q, want no such key", key, v)
+		}
+	}
+}

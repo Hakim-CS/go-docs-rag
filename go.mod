@@ -11,6 +11,7 @@ require (
 	github.com/openai/openai-go/v3 v3.33.0
 	github.com/pgvector/pgvector-go v0.3.0
 	github.com/prometheus/client_golang v1.25.0
+	golang.org/x/mod v0.44.0
 )
 
 require (

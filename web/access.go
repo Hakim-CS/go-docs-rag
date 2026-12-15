@@ -27,6 +27,7 @@ type KeyStore interface {
 type ProjectStore interface {
 	Create(ctx context.Context, name string) error
 	Counts(ctx context.Context, name string) (projects.Counts, error)
+	SetSources(ctx context.Context, name string, sources []string) (projects.Counts, error)
 }
 
 type keyCtxKey struct{}

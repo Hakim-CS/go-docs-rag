@@ -30,17 +30,18 @@ const testFloor = 0.5
 type chunk struct {
 	project, source, id, text string
 	score                     float32
+	meta                      map[string]string // besides source
 }
 
 // testChunks holds two projects. std's best chunk outscores team-a's, and
 // std has more chunks than the default k.
 var testChunks = []chunk{
-	{"std", "sync.txt", "sync.txt#0", "func (m *Mutex) Lock()", 0.9},
-	{"team-a", "acme.txt", "acme.txt#0", "func Retry(n int)", 0.8},
-	{"std", "io.txt", "io.txt#3", "func Copy(dst Writer, src Reader)", 0.7},
-	{"team-a", "acme.txt", "acme.txt#1", "type Backoff struct", 0.6},
-	{"std", "os.txt", "os.txt#1", "func Exit(code int)", 0.3},
-	{"std", "fmt.txt", "fmt.txt#2", "func Println(a ...any)", 0.2},
+	{"std", "sync.txt", "sync.txt#0", "func (m *Mutex) Lock()", 0.9, nil},
+	{"team-a", "acme.txt", "acme.txt#0", "func Retry(n int)", 0.8, nil},
+	{"std", "io.txt", "io.txt#3", "func Copy(dst Writer, src Reader)", 0.7, nil},
+	{"team-a", "acme.txt", "acme.txt#1", "type Backoff struct", 0.6, nil},
+	{"std", "os.txt", "os.txt#1", "func Exit(code int)", 0.3, nil},
+	{"std", "fmt.txt", "fmt.txt#2", "func Println(a ...any)", 0.2, nil},
 }
 
 // chunkStore is a vector.Store that answers every query with its chunks,
@@ -69,8 +70,10 @@ func (c *chunkStore) Query(ctx context.Context, _ []float32, k int, project stri
 		if project != "" && ch.project != project {
 			continue
 		}
+		meta := map[string]string{"source": ch.source}
+		maps.Copy(meta, ch.meta)
 		out = append(out, vector.Result{
-			Document: vector.Document{ID: ch.id, Content: ch.text, Metadata: map[string]string{"source": ch.source}},
+			Document: vector.Document{ID: ch.id, Content: ch.text, Metadata: meta},
 			Score:    ch.score,
 		})
 	}
@@ -169,7 +172,7 @@ func TestSearchReturnsHits(t *testing.T) {
 // The floor gates the question: when even the best hit is below it, the
 // answer is a refusal with an empty list, not null.
 func TestSearchRefusesBelowFloor(t *testing.T) {
-	h, _ := searchServer(t, &chunkStore{chunks: []chunk{{"std", "os.txt", "os.txt#1", "func Exit(code int)", 0.3}}}, Options{})
+	h, _ := searchServer(t, &chunkStore{chunks: []chunk{{"std", "os.txt", "os.txt#1", "func Exit(code int)", 0.3, nil}}}, Options{})
 	w := search(h, url.Values{"q": {"what is the weather"}})
 	body, hits := searchBody(t, w)
 	if string(body["refused"]) != "true" || len(hits) != 0 || !strings.Contains(w.Body.String(), `"hits":[]`) {
@@ -307,5 +310,21 @@ func TestSearchStopsAtChatTimeout(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if took := time.Since(start); took > time.Second || w.Code != http.StatusInternalServerError {
 		t.Fatalf("status %d after %v, want 500 soon after the 50ms timeout", w.Code, took)
+	}
+}
+
+// A pushed package's hit says which module, version and package it comes
+// from. A file's hit has no such fields (TestSearchReturnsHits).
+func TestSearchHitsCarryPackageFields(t *testing.T) {
+	const name = "example.com/m@v1.2.3/sub"
+	h, _ := searchServer(t, &chunkStore{chunks: []chunk{{"team-a", name, name + "#0", "func Frob()", 0.9,
+		map[string]string{"module": "example.com/m", "version": "v1.2.3", "package": "example.com/m/sub"}}}}, Options{})
+	_, hits := searchBody(t, search(h, url.Values{"q": {"frob"}}))
+	if len(hits) != 1 {
+		t.Fatalf("got %d hits, want 1", len(hits))
+	}
+	hit := hits[0]
+	if hit["source"] != name || hit["module"] != "example.com/m" || hit["version"] != "v1.2.3" || hit["package"] != "example.com/m/sub" {
+		t.Errorf("hit = %v, want the package's fields", hit)
 	}
 }

@@ -45,7 +45,7 @@ type UnknownSourcesError struct {
 }
 
 func (e *UnknownSourcesError) Error() string {
-	const show = 10
+	const show = 20
 	if len(e.Names) <= show {
 		return "unknown sources: " + strings.Join(e.Names, ", ")
 	}

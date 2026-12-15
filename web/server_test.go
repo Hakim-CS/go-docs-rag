@@ -65,13 +65,14 @@ func (fixedEmbedder) Scheme() string                                        { re
 type fakeQueue struct {
 	mu        sync.Mutex
 	texts     map[string]string
-	unchanged bool  // Enqueue reports the text as already indexed
-	err       error // returned by Enqueue
+	packages  map[string]string // texts pushed with EnqueuePackage, by name
+	unchanged bool              // Enqueue reports the text as already indexed
+	err       error             // returned by Enqueue
 	statuses  map[string]jobs.SourceStatus
 }
 
 func newFakeQueue() *fakeQueue {
-	return &fakeQueue{texts: map[string]string{}, statuses: map[string]jobs.SourceStatus{}}
+	return &fakeQueue{texts: map[string]string{}, packages: map[string]string{}, statuses: map[string]jobs.SourceStatus{}}
 }
 
 func (q *fakeQueue) Enqueue(_ context.Context, name, text string) (jobs.Enqueued, error) {
@@ -81,6 +82,23 @@ func (q *fakeQueue) Enqueue(_ context.Context, name, text string) (jobs.Enqueued
 		return jobs.Enqueued{}, q.err
 	}
 	q.texts[name] = text
+	if q.unchanged {
+		return jobs.Enqueued{SourceID: 1, Unchanged: true}, nil
+	}
+	return jobs.Enqueued{SourceID: 1, JobID: 42}, nil
+}
+
+// EnqueuePackage applies the real rules for a package's fields.
+func (q *fakeQueue) EnqueuePackage(_ context.Context, p jobs.Package, text string) (jobs.Enqueued, error) {
+	if err := p.Validate(); err != nil {
+		return jobs.Enqueued{}, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.err != nil {
+		return jobs.Enqueued{}, q.err
+	}
+	q.packages[p.Name()] = text
 	if q.unchanged {
 		return jobs.Enqueued{SourceID: 1, Unchanged: true}, nil
 	}

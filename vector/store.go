@@ -11,8 +11,8 @@ type Document struct {
 	ID      string
 	Content string
 	// Metadata is round-tripped verbatim. Keys used today: source,
-	// chunk_index, chunks, ingested_at, embed_scheme, content_sha256, and
-	// for images type/image_path.
+	// chunk_index, chunks, ingested_at, embed_scheme, content_sha256, for
+	// images type/image_path, and for pushed packages module/version/package.
 	Metadata  map[string]string
 	Embedding []float32
 }

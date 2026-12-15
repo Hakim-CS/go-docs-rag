@@ -146,6 +146,7 @@ All flags are in [docs/eval.md](docs/eval.md#running-it). Configuration, the HTT
 - **The eval scores retrieval, not answers.** There is no answer-level eval yet, and declaration chunks are small (median 297 bytes), so each excerpt gives the model less context.
 - **The client owns the conversation history.** The server rejects client-sent `system` messages, but a client can still forge `assistant` turns. Server-side sessions would close this.
 - **Uploaded documents are retrieved into the prompt**, so anyone allowed to upload can attempt indirect prompt injection. Uploads need a write key or a loopback bind, and they are stored under their own `upload/` source, so they can't replace a corpus document. The regex filter in `web/injection.go` is a tripwire, not a security boundary.
+- **Pushed package docs are untrusted input.** A dependency's doc comments can hold instructions aimed at AI tools. Search returns them as data, with the module, version and package they come from; it does not filter them, and an AI tool that reads the results must not follow them as orders.
 - **Abstention is measured on only 30 questions**, and the CI gate allows two questions of noise there. A gate on the separation AUC would be sharper ([details](docs/eval.md#the-ci-gate)).
 - Only `go doc` text is split on declarations; other documents use byte windows, and the overlap start isn't snapped to a word boundary. Conversation history is in memory only.
 

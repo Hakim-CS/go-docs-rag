@@ -36,14 +36,16 @@ const maxUploadBytes = 10 << 20
 const readyTimeout = 2 * time.Second
 
 // SourceQueue is the index queue as the server uses it (jobs.Queue):
-// uploads are enqueued, and the status route reads a source's state.
+// uploads and pushed packages are enqueued, and the status route reads a
+// source's state.
 type SourceQueue interface {
 	Enqueue(ctx context.Context, name, text string) (jobs.Enqueued, error)
+	EnqueuePackage(ctx context.Context, p jobs.Package, text string) (jobs.Enqueued, error)
 	Status(ctx context.Context, name string) (jobs.SourceStatus, error)
 }
 
-// uploadQueued answers a text upload: 202 with the job to follow, or 200
-// when the same text is already indexed.
+// uploadQueued answers a text upload or a pushed package: 202 with the
+// job to follow, or 200 when the same text is already indexed.
 type uploadQueued struct {
 	Source    string `json:"source"`
 	JobID     int64  `json:"job_id,omitempty"`
@@ -84,7 +86,7 @@ type Options struct {
 	// Keys checks the keys sent as "Authorization: Bearer <key>" and backs
 	// the key admin routes; nil (no database) ignores the header.
 	Keys KeyStore
-	// Projects backs POST /v1/projects and the project check of
+	// Projects backs the /v1/projects routes and the project check of
 	// /v1/search; nil (no database) answers 503.
 	Projects ProjectStore
 	// PublicRead opens the read routes to requests without a key on a
@@ -202,6 +204,8 @@ func (s *Server) Routes() http.Handler {
 			if s.client.HasVision() {
 				r.With(write).Post("/api/caption", s.handleCaption)
 			}
+			r.With(write).Post("/v1/packages", s.handlePushPackage)
+			r.With(write).Put("/v1/projects/{name}/sources", s.handleSetProjectSources)
 
 			r.With(admin).Get("/v1/keys", s.handleListKeys)
 			r.With(admin).Post("/v1/keys", s.handleCreateKey)
@@ -466,6 +470,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	writeQueued(w, source, res)
+}
+
+// writeQueued answers for a text the queue took.
+func writeQueued(w http.ResponseWriter, source string, res jobs.Enqueued) {
 	if res.Unchanged {
 		writeJSON(w, http.StatusOK, uploadQueued{Source: source, Status: "indexed"})
 		return

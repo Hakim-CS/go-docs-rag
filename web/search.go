@@ -22,9 +22,14 @@ const (
 	searchMaxK          = 20
 )
 
+// searchHit is one chunk. Module, Version and Package are set for the
+// docs of a pushed package.
 type searchHit struct {
 	Score   float64 `json:"score"`
 	Source  string  `json:"source"`
+	Module  string  `json:"module,omitempty"`
+	Version string  `json:"version,omitempty"`
+	Package string  `json:"package,omitempty"`
 	ChunkID string  `json:"chunk_id"`
 	Text    string  `json:"text"`
 }
@@ -114,7 +119,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, res := range results {
-		resp.Hits = append(resp.Hits, searchHit{Score: score32(res.Score), Source: res.Source, ChunkID: res.ChunkID, Text: res.Content})
+		resp.Hits = append(resp.Hits, searchHit{
+			Score: score32(res.Score), Source: res.Source,
+			Module: res.Module, Version: res.Version, Package: res.Package,
+			ChunkID: res.ChunkID, Text: res.Content,
+		})
 	}
 	resp.Refused = len(resp.Hits) == 0
 

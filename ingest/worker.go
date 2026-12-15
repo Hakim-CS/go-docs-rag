@@ -149,7 +149,7 @@ func (w *Worker) run(ctx context.Context, job *jobs.Job) {
 		w.extend(jobCtx, job, cancelJob, &lost, log)
 	}()
 
-	docs, err := prepare(jobCtx, job.Name, job.Text, nil, Options{}, w.embedder)
+	docs, err := prepare(jobCtx, job.Name, job.Text, packageMetadata(job.Pkg), Options{}, w.embedder)
 	cancelJob()
 	<-extending
 	if err == nil {
@@ -251,7 +251,7 @@ func IndexNext(ctx context.Context, q JobQueue, embedder llm.Embedder) (int, err
 	if job == nil {
 		return 0, errors.New("no index job to run")
 	}
-	docs, err := prepare(ctx, job.Name, job.Text, nil, Options{}, embedder)
+	docs, err := prepare(ctx, job.Name, job.Text, packageMetadata(job.Pkg), Options{}, embedder)
 	if err != nil {
 		return 0, fmt.Errorf("index %s: %w", job.Name, err)
 	}
@@ -263,4 +263,13 @@ func IndexNext(ctx context.Context, q JobQueue, embedder llm.Embedder) (int, err
 		return 0, fmt.Errorf("index %s: a newer text was queued meanwhile", job.Name)
 	}
 	return len(docs), nil
+}
+
+// packageMetadata records a pushed package's fields on its chunks, so
+// search returns them without a join. A file has none.
+func packageMetadata(p jobs.Package) map[string]string {
+	if p == (jobs.Package{}) {
+		return nil
+	}
+	return map[string]string{"module": p.Module, "version": p.Version, "package": p.Path}
 }

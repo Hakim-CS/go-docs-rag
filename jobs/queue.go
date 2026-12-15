@@ -91,14 +91,24 @@ func validate(name, text string) error {
 //
 // The source row is locked for the whole transaction, so concurrent
 // calls for one name take turns.
+//
+// name must not contain "@", which marks a pushed package's name (see
+// EnqueuePackage): a file can never replace a package's docs.
 func (q *Queue) Enqueue(ctx context.Context, name, text string) (Enqueued, error) {
+	if strings.Contains(name, "@") {
+		return Enqueued{}, fmt.Errorf("%w: name must not contain '@' (kept for pushed packages)", ErrInvalid)
+	}
+	return q.enqueueSource(ctx, name, Package{}, text)
+}
+
+func (q *Queue) enqueueSource(ctx context.Context, name string, p Package, text string) (Enqueued, error) {
 	if err := validate(name, text); err != nil {
 		return Enqueued{}, err
 	}
 	var e Enqueued
 	err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
 		var err error
-		e, err = q.enqueue(ctx, tx, name, text)
+		e, err = q.enqueue(ctx, tx, name, p, text)
 		return err
 	})
 	if err != nil {
@@ -107,12 +117,13 @@ func (q *Queue) Enqueue(ctx context.Context, name, text string) (Enqueued, error
 	return e, nil
 }
 
-func (q *Queue) enqueue(ctx context.Context, tx pgx.Tx, name, text string) (Enqueued, error) {
+func (q *Queue) enqueue(ctx context.Context, tx pgx.Tx, name string, p Package, text string) (Enqueued, error) {
 	// A new name needs a row before it can be locked. With DO NOTHING,
 	// concurrent first uploads wait on the unique index instead of failing.
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO sources (name, status) VALUES ($1, 'queued')
-		ON CONFLICT (name) DO NOTHING`, name); err != nil {
+		INSERT INTO sources (name, module_path, module_version, package_path, status)
+		VALUES ($1, $2, $3, $4, 'queued')
+		ON CONFLICT (name) DO NOTHING`, name, p.Module, p.Version, p.Path); err != nil {
 		return Enqueued{}, err
 	}
 	var (
@@ -214,10 +225,11 @@ var ErrLeaseLost = errors.New("job lease lost")
 
 // Job is a claimed job and the text it indexes. ContentSHA256 is the
 // version the worker embeds; Complete writes only if it is still the
-// version wanted.
+// version wanted. Pkg is empty for files and uploads.
 type Job struct {
 	ID, SourceID                        int64
 	Name, Text, ContentSHA256, WorkerID string
+	Pkg                                 Package
 	Attempts                            int
 }
 
@@ -270,8 +282,9 @@ func (q *Queue) Claim(ctx context.Context, workerID string, lease time.Duration)
 		// commits in between then never pairs its new text with this job
 		// under the old hash.
 		if err := tx.QueryRow(ctx, `
-			SELECT name, raw_text, content_sha256 FROM sources WHERE id = $1`, j.SourceID).
-			Scan(&j.Name, &j.Text, &j.ContentSHA256); err != nil {
+			SELECT name, raw_text, content_sha256, module_path, module_version, package_path
+			FROM sources WHERE id = $1`, j.SourceID).
+			Scan(&j.Name, &j.Text, &j.ContentSHA256, &j.Pkg.Module, &j.Pkg.Version, &j.Pkg.Path); err != nil {
 			return err
 		}
 		job = &j

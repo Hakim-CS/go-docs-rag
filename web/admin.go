@@ -145,19 +145,29 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 // (415 otherwise), at most 1 MB (413), no unknown fields and nothing after
 // the object (400). When it returns false it has answered the request.
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	return s.decodeJSONUpTo(w, r, v, maxJSONBodyBytes, "request body too large")
+}
+
+// decodeJSONUpTo is decodeJSON with its own body limit, and the message
+// of the 413 for a body over it.
+func (s *Server) decodeJSONUpTo(w http.ResponseWriter, r *http.Request, v any, limit int64, tooLarge string) bool {
 	if mediaType(r) != "application/json" {
 		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 		return false
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		s.rejectBody(w, r, err, "invalid JSON body")
+	err, msg := dec.Decode(v), "invalid JSON body"
+	if err == nil {
+		if err = dec.Decode(&struct{}{}); errors.Is(err, io.EOF) {
+			return true
+		}
+		msg = "invalid JSON body: one object expected"
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
 		return false
 	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		s.rejectBody(w, r, err, "invalid JSON body: one object expected")
-		return false
-	}
-	return true
+	s.rejectBody(w, r, err, msg)
+	return false
 }

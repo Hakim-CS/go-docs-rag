@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -92,11 +93,39 @@ func (f *fakeKeys) Revoke(_ context.Context, id int64) error {
 }
 
 // fakeProjects is an in-memory ProjectStore with the real name rule.
-// Counts answers from counts for a project in names.
+// Counts answers from counts for a project in names. SetSources records
+// the set in sets and knows only the sources in known.
 type fakeProjects struct {
 	mu     sync.Mutex
 	names  map[string]bool
 	counts map[string]projects.Counts
+	known  []string
+	sets   map[string][]string
+}
+
+func (f *fakeProjects) SetSources(_ context.Context, name string, sources []string) (projects.Counts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.names[name] {
+		return projects.Counts{}, fmt.Errorf("set sources of %s: %w", name, projects.ErrNotFound)
+	}
+	var unknown []string
+	for _, src := range sources {
+		if strings.ContainsRune(src, 0) { // as Postgres does
+			return projects.Counts{}, errors.New("invalid byte sequence for encoding UTF8: 0x00")
+		}
+		if !slices.Contains(f.known, src) {
+			unknown = append(unknown, src)
+		}
+	}
+	if len(unknown) > 0 {
+		return projects.Counts{}, fmt.Errorf("set sources of %s: %w", name, &projects.UnknownSourcesError{Names: unknown})
+	}
+	if f.sets == nil {
+		f.sets = map[string][]string{}
+	}
+	f.sets[name] = sources
+	return projects.Counts{Sources: len(sources), NotIndexed: f.counts[name].NotIndexed}, nil
 }
 
 func (f *fakeProjects) Counts(_ context.Context, name string) (projects.Counts, error) {
@@ -181,6 +210,13 @@ func guardedRoutes() []guardedRoute {
 		{keys.Write, func(t *testing.T) *http.Request {
 			return multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
 		}, http.StatusAccepted},
+		{keys.Write, func(*testing.T) *http.Request {
+			return jsonRequest(http.MethodPost, "/v1/packages", `{"module":"example.com/m","version":"v1.0.0","package":"example.com/m","text":"package m"}`)
+		}, http.StatusAccepted},
+		// accessServer has no project: the handler answers 404.
+		{keys.Write, func(*testing.T) *http.Request {
+			return jsonRequest(http.MethodPut, "/v1/projects/team-a/sources", `{"sources":[]}`)
+		}, http.StatusNotFound},
 		{keys.Admin, func(*testing.T) *http.Request { return httptest.NewRequest(http.MethodGet, "/v1/keys", nil) }, http.StatusOK},
 	}
 }
@@ -243,6 +279,8 @@ func TestEveryRouteHasItsScope(t *testing.T) {
 		{http.MethodPost, "/api/upload", keys.Write},
 		{http.MethodPost, "/api/upload/image", keys.Write},
 		{http.MethodPost, "/api/caption", keys.Write},
+		{http.MethodPost, "/v1/packages", keys.Write},
+		{http.MethodPut, "/v1/projects/team-a/sources", keys.Write},
 		{http.MethodGet, "/v1/keys", keys.Admin},
 		{http.MethodPost, "/v1/keys", keys.Admin},
 		{http.MethodDelete, "/v1/keys/1", keys.Admin},

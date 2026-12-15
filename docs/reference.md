@@ -12,7 +12,7 @@
 | `DATABASE_URL`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | App database; the compose file reads the password and publishes Postgres on `127.0.0.1:${POSTGRES_PORT:-5432}`. Change the port (and `DATABASE_URL`) if a local Postgres already uses 5432. |
 | `EVAL_DATABASE_URL` | Eval database (truncated on every run). |
 | `SYSTEM_PROMPT_FILE` | System prompt, default `prompts/system-custom.md`. |
-| `INGEST_DIR`, `PROCESSED_DIR`, `IMAGES_DIR` | Watched folder, archive folder, uploaded images. A text file dropped in `INGEST_DIR` is queued for indexing, then moved to `PROCESSED_DIR`; a file the queue did not take (unsupported, unreadable, or a database error) stays where it is. |
+| `INGEST_DIR`, `PROCESSED_DIR`, `IMAGES_DIR` | Watched folder, archive folder, uploaded images. A text file dropped in `INGEST_DIR` is queued for indexing, then moved to `PROCESSED_DIR`; a file the queue did not take (unsupported, unreadable, `@` in its name, or a database error) stays where it is. |
 | `SEED_DIR` | Folder queued for indexing at startup, for example `./corpus`. Its files are not moved. The queue skips a file already indexed with the same embedding scheme and the same content (SHA-256), so a restart only embeds what changed; the startup line `seeded` counts `queued`, `unchanged` and `failed` files. The files make up the `SEED_PROJECT` project. Subfolders are ignored. Must differ from `INGEST_DIR`. Default empty (off). |
 | `SEED_PROJECT` | The project the seed fills, created if missing; the eval searches it too. When every file was queued, the project becomes exactly the seeded files, so a file removed from `SEED_DIR` leaves it. When a file failed, the project keeps its old files (a `WARN` line says so) and the next start tries again. Same name rules as other projects. Default `std`. |
 | `HTTP_ADDR` | Web server address (default `127.0.0.1:8080`). |
@@ -34,12 +34,12 @@ The schema is versioned SQL in `db/migrations/`, embedded in the binary. At star
 Tables:
 
 - `documents`: one row per chunk: text, JSONB metadata (`source`, `embed_scheme`, `content_sha256`, ...) and the embedding, with an HNSW index. `source_id` links the chunk to its `sources` row (deleting the source deletes its chunks); it is empty for images, which are indexed without the queue.
-- `sources`: one row per indexed document (a corpus file or an upload), by unique `name`. `raw_text` keeps the text, so a new embedding model can re-index it without the original file. `content_sha256` (hex SHA-256 of the text) is the version wanted; `embed_scheme`, `chunks` and `indexed_at` describe the stored chunks. `status` is `queued`, `indexed` or `failed`, with `last_error`.
+- `sources`: one row per indexed document (a corpus file, an upload or a pushed package), by unique `name`. `module_path`, `module_version` and `package_path` are set for a pushed package and empty for the rest. `raw_text` keeps the text, so a new embedding model can re-index it without the original file. `content_sha256` (hex SHA-256 of the text) is the version wanted; `embed_scheme`, `chunks` and `indexed_at` describe the stored chunks. `status` is `queued`, `indexed` or `failed`, with `last_error`.
 - `projects` and `project_sources`: a project is a named set of sources (a team's dependencies, or the standard library). A source can be in many projects; its chunks are stored once. Names are 1 to 64 letters, digits, `.`, `_` or `-`, starting with a letter or digit. A project's set is replaced whole, in one transaction: if any name has no source, nothing changes.
 - `api_keys`: one row per API key (see [API keys](#api-keys)): `name`, `scope`, `prefix` (the key's first 12 characters), the key's SHA-256, `created_at`, `last_used_at` and `revoked_at`. The key itself is not stored. The eval's reset of its database keeps this table.
 - `index_jobs`: the indexing queue. `status` is `queued`, `running`, `done`, `failed` or `superseded`, with `attempts`, `last_error`, `run_after` (retry backoff), `lease_until` and `worker_id`. A source has at most one queued job (a partial unique index); a running job may exist next to it.
 
-Enqueueing a text for a source does one of three things, in one transaction with the source row locked: nothing, if that text is already indexed with the current embedding scheme; return the job already queued or running for that text; or store the text and queue a job (a queued job is reused, because a job reads the newest text when it starts). Names are 1 to 512 bytes of UTF-8 without NUL; the text must be UTF-8 without NUL and not blank.
+Enqueueing a text for a source does one of three things, in one transaction with the source row locked: nothing, if that text is already indexed with the current embedding scheme; return the job already queued or running for that text; or store the text and queue a job (a queued job is reused, because a job reads the newest text when it starts). Names are 1 to 512 bytes of UTF-8 without NUL; `@` is kept for [pushed packages](#pushing-package-docs), so a seeded or watched file with `@` in its name is refused: the app logs an error and leaves the file where it is. the text must be UTF-8 without NUL and not blank.
 
 Search can be limited to one project. Every connection searches the HNSW index with `hnsw.ef_search` 800 and `hnsw.iterative_scan` `strict_order`. The index finds its nearest candidates first and the project filter runs on them, so a project with few chunks among them would get fewer than k hits. An iterative scan keeps going until k rows pass the filter, up to `hnsw.max_scan_tuples` (pgvector's default, 20,000 tuples), and keeps them in distance order. For a small project the planner often skips the HNSW index and reads the project's chunks directly, which is exact.
 
@@ -115,7 +115,7 @@ Only the key goes to stdout; a note with its ID, prefix and scope goes to stderr
 | --- | --- |
 | none | `/healthz`, `/readyz`, `/chat` (the page) |
 | `read` | `POST /api/chat/stream`, `GET /v1/search`, `GET /v1/sources/*`, `GET /images/*` |
-| `write` | `POST /api/upload`, `POST /api/upload/image`, `POST /api/caption` |
+| `write` | `POST /v1/packages`, `PUT /v1/projects/{name}/sources`, `POST /api/upload`, `POST /api/upload/image`, `POST /api/caption` |
 | `admin` | `POST /v1/projects`, `GET /v1/keys`, `POST /v1/keys`, `DELETE /v1/keys/{id}` |
 
 - **A key that is sent is always checked.** If `Authorization: Bearer <key>` names a key that is unknown or revoked, the answer is 401 on every bind, so a wrong key is never quietly treated as no key. A key anywhere else (the query string, another header) is ignored: URLs end up in logs and browser history. If the database can't be reached, the check fails with 500, never 401. Without a database there are no keys, and the header is ignored.
@@ -151,8 +151,10 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8080/v1/keys/2
 | `GET` | `/chat` | Browser chat UI. |
 | `POST` | `/api/chat/stream` | `{"messages":[...]}` → SSE `delta` / `done` / `error` events. Only `user`/`assistant` roles are accepted. Requires `Content-Type: application/json` (415 otherwise) and a body of at most 1 MB (413). |
 | `POST` | `/api/upload` | Queue a `.txt` / `.md` file for indexing. It is stored as source `upload/<timestamp>-<name>`, so it never replaces a corpus document. Answers `202 {"source", "job_id", "status": "queued", "status_url"}`; follow `status_url` until `status` is `indexed` (or `failed`). Text that is blank or not UTF-8 gets 400; no database, 503. |
-| `GET` | `/v1/search?q=...&project=...&k=...` | Search without the chat model: `{"project", "refused", "not_indexed", "hits": [{"score", "source", "chunk_id", "text"}]}`, best hit first. `q` is required, at most 2048 bytes after trimming, valid UTF-8. `k` is 1 to 20 (default 5). `project` is optional (without it, search covers every chunk); an invalid name is 400, an unknown one 404. `refused` is true when even the best hit is below `RETRIEVAL_MIN_SCORE`; then `hits` is `[]`. `project` and `not_indexed` appear only with a project: `not_indexed` counts its sources that are queued or failed, so the results may be incomplete. Same retriever as the chat, and no chat-model call. No database: 503. |
+| `GET` | `/v1/search?q=...&project=...&k=...` | Search without the chat model: `{"project", "refused", "not_indexed", "hits": [{"score", "source", "module", "version", "package", "chunk_id", "text"}]}`, best hit first. `module`, `version` and `package` appear only on hits from a [pushed package](#pushing-package-docs). `q` is required, at most 2048 bytes after trimming, valid UTF-8. `k` is 1 to 20 (default 5). `project` is optional (without it, search covers every chunk); an invalid name is 400, an unknown one 404. `refused` is true when even the best hit is below `RETRIEVAL_MIN_SCORE`; then `hits` is `[]`. `project` and `not_indexed` appear only with a project: `not_indexed` counts its sources that are queued or failed, so the results may be incomplete. Same retriever as the chat, and no chat-model call. No database: 503. |
 | `GET` | `/v1/sources/{name}` | A source's indexing state: `{"source", "status", "chunks", "indexed_at", "job_id", "job_status", "attempts"}`, or 404. `status` is `queued`, `indexed` or `failed`; the stored error stays in the server (it can name internal hosts). The name is the rest of the path, so `upload/...` names work; escape spaces and `%`. |
+| `POST` | `/v1/packages` | Queue one Go package's docs. See [Pushing package docs](#pushing-package-docs). |
+| `PUT` | `/v1/projects/{name}/sources` | Replace a project's whole set of sources. See [Pushing package docs](#pushing-package-docs). |
 | `POST` | `/api/upload/image` | Ingest an image by its description. |
 | `POST` | `/api/caption` | Caption an image (when `VISION_MODEL` is set). |
 | `GET` | `/images/{file}` | Uploaded images (no directory listing). |
@@ -168,6 +170,33 @@ curl http://127.0.0.1:8080/v1/sources/upload/1765620000000000000-notes.md
 curl -H "Authorization: Bearer $READ_KEY" 'http://127.0.0.1:8080/v1/search?q=how+do+I+wrap+an+error&project=std&k=2'
 # {"project":"std","refused":false,"not_indexed":0,"hits":[{"score":0.73739284,"source":"errors.txt","chunk_id":"errors.txt#0","text":"package errors // import \"errors\"\nPackage errors implements functions to manipulate errors..."},...]}
 ```
+
+### Pushing package docs
+
+A project's dependencies reach the server in two steps, both with a `write` key and JSON bodies (`Content-Type: application/json`, otherwise 415). An admin creates the project first ([Admin API](#admin-api)).
+
+1. `POST /v1/packages` with `{"module", "version", "package", "text"}`, once per package. `text` is the output of `go doc -all <package>`.
+   - 202 `{"source", "job_id", "status": "queued", "status_url"}`, or 200 `{"source", "status": "indexed"}` when this text is already indexed, so pushing again is cheap.
+   - The server builds the source name: `<module>@<version>`, then the package's path inside the module, for example `github.com/jackc/pgx/v5@v5.9.2/pgxpool`. Files and uploads can't have `@` in their name, so a push never replaces one.
+   - 400 when a field breaks the Go tool's rules: `module` and `package` must be import paths, `package` must be in `module`, and `version` must be a full module version (`v1.2.3`, a pseudo-version, `+incompatible`; not `v1`), or `replaced-` and 12 lowercase hex digits for a module replaced by local code.
+   - 413 when the text is over 10 MiB, or the whole body over 12 MiB.
+2. `PUT /v1/projects/{name}/sources` with `{"sources": [...]}`, the names from step 1. It replaces the whole set in one transaction. Any existing source may be listed, also a file like `sync.txt`.
+   - 200 `{"project", "sources", "not_indexed"}`.
+   - 400 when a name is unknown (the answer lists up to 20 of them), when there are more than 5000, or when `sources` is missing. The project does not change. An empty list `[]` empties it.
+   - 404 when the project does not exist.
+
+```sh
+PKG=github.com/go-chi/httprate
+VERSION=$(go list -m -f '{{.Version}}' $PKG)
+go doc -all $PKG | jq -Rs --arg m $PKG --arg v $VERSION '{module: $m, version: $v, package: $m, text: .}' |
+  curl -H "Authorization: Bearer $WRITE_KEY" -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8080/v1/packages
+# {"source":"github.com/go-chi/httprate@v0.16.1","job_id":2,"status":"queued","status_url":"/v1/sources/github.com/go-chi/httprate@v0.16.1"}
+curl -X PUT -H "Authorization: Bearer $WRITE_KEY" -H 'Content-Type: application/json' \
+  -d '{"sources":["github.com/go-chi/httprate@v0.16.1"]}' http://127.0.0.1:8080/v1/projects/team-a/sources
+# {"project":"team-a","sources":1,"not_indexed":1}
+```
+
+Pushed text is not written to disk and not scanned by the injection filter: docs are data, and a tokenizer's docs may contain `<|im_start|>`. Treat it as untrusted input (see [Known limitations](../README.md#known-limitations)).
 
 ## Tests
 
