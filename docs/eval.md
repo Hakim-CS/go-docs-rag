@@ -17,8 +17,6 @@ Measured by `go run ./cmd/eval` over 202 in-scope and 30 out-of-scope questions 
 | Out-of-scope abstention | 0.500 |
 | Misses: right file / wrong file | 31 / 5 |
 | Separation AUC (best score, in- vs out-of-scope) | 0.984 |
-| Index matches exact search (top-5 scores), all | 232 / 232 |
-| Index matches exact search (top-5 scores), project std | 232 / 232 |
 | Query latency p50 / p95 (embed + search, local Ollama) | 42 ms / 51 ms |
 
 **The jump from 0.709 to 0.822 is not an improvement.** It comes from adding 85 identifier-style questions that vector search handles well; the original 117 give exactly the old numbers (the second column). The baseline was re-written for the larger set, so older numbers in these docs (0.709, 147 questions) refer to the original set.
@@ -38,7 +36,7 @@ That is what the next retrieval changes target (see the [Roadmap](../README.md#r
 - The report splits misses into *right file* (a ranking problem) and *wrong file* (a coverage problem), so each change can target the one that dominates.
 - The eval refuses to run on an index embedded with a different model or document prefix than the current settings (each chunk records its `embed_scheme`).
 - The eval searches the way the app searches a project. Its ingest creates each file's `sources` row through the queue and puts the files in the `std` project (`SEED_PROJECT`); every question is then searched through that project's filter, so CI tests the filtered path. With `-skip-ingest` on a database without the project, it stops instead of reporting zeros.
-- The report has a row `Index matches exact search (top-5 scores)` per search scope: the whole index, then each project. Each compares the HNSW index with a sequential scan for every question. A project filter runs after the HNSW scan, so a project can disagree while the whole index agrees. Below N / N the numbers depend on the index, not only on the embeddings and chunking (see [the HNSW change](experiments.md#change-a-wider-hnsw-search-and-an-index-check-in-the-report-shipped)).
+- Search is exact, so the numbers depend only on the embeddings and the chunking, not on how an index was built. Until an [HNSW index was removed](experiments.md#change-exact-search-no-hnsw-index-shipped), the report had a row that compared the index with a sequential scan. A test now does that job: `TestQueryMatchesBruteForce` searches 30,000 chunks laid out so that an HNSW index misses some.
 
 `corpus/` is generated from the Go toolchain's own docs (`go run ./cmd/corpus`, which calls `go doc -all`) and committed, so the eval is reproducible offline.
 

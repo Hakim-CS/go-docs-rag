@@ -27,10 +27,8 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/Hakim-CS/go-docs-rag/rag"
-	"github.com/Hakim-CS/go-docs-rag/vector"
 	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -205,14 +203,6 @@ func run(o options) error {
 		printSweep(cases, rawOuts, scores)
 		return nil
 	}
-	names, err := ps.Names(ctx)
-	if err != nil {
-		return err
-	}
-	agreement, err := indexAgreement(ctx, store, embedder, cases, o.k, names)
-	if err != nil {
-		return err
-	}
 
 	// Only this pass reranks: the sweep and AUC above are about cosine scores.
 	reranker, err := newReranker(o.rerank, cfg)
@@ -232,7 +222,7 @@ func run(o options) error {
 		Scheme: embedder.Scheme(), QueryPrefix: cfg.EmbeddingQueryPrefix, Cases: len(cases),
 	}
 	results := Results{Settings: cur, Cases: caseResults(cases, outs, scores)}
-	printReport(cur, cases, outs, separation(results.Cases), agreement)
+	printReport(cur, cases, outs, separation(results.Cases))
 
 	if o.out != "" {
 		if err := writeResults(o.out, results); err != nil {
@@ -459,7 +449,7 @@ func slice(cases []Case, outs []outcome, kind string) (int, Metrics) {
 	return len(cs), score(cs, sub)
 }
 
-func printReport(b Baseline, cases []Case, outs []outcome, separationAUC float64, agreement []scopeAgreement) {
+func printReport(b Baseline, cases []Case, outs []outcome, separationAUC float64) {
 	lat := make([]time.Duration, len(outs))
 	for i, o := range outs {
 		lat[i] = o.latency
@@ -498,14 +488,7 @@ func printReport(b Baseline, cases []Case, outs []outcome, separationAUC float64
 	}
 	fmt.Printf("| Misses (right file / wrong file) | %d / %d |\n", rightFile, wrongFile)
 	fmt.Printf("| Separation AUC (best score, in- vs out-of-scope) | %.3f |\n", separationAUC)
-	rows, warnings := agreementReport(b.K, len(cases), agreement)
-	for _, row := range rows {
-		fmt.Println(row)
-	}
 	fmt.Printf("| Latency p50 / p95 | %s / %s |\n", pct(0.5), pct(0.95))
-	for _, w := range warnings {
-		fmt.Printf("\n%s\n", w)
-	}
 
 	if len(misses) > 0 {
 		fmt.Printf("\n<details><summary>%d failures</summary>\n\n%s\n\n</details>\n", len(misses), strings.Join(misses, "\n"))
@@ -524,83 +507,6 @@ func gated(outs []outcome, scores [][]float64, floor float64) []outcome {
 		}
 	}
 	return out
-}
-
-// sameScores reports whether two result lists have the same scores in the
-// same order. Equal scores mean equal results up to ties, which may come
-// back in a different order.
-func sameScores(a, b []vector.Result) bool {
-	return slices.EqualFunc(a, b, func(x, y vector.Result) bool { return math.Abs(float64(x.Score-y.Score)) < 1e-6 })
-}
-
-// exactSearcher has the shipped search and the exact scan it is checked
-// against (pgvector.Store).
-type exactSearcher interface {
-	Query(ctx context.Context, embedding []float32, topK int, project string) ([]vector.Result, error)
-	QueryExact(ctx context.Context, embedding []float32, topK int, project string) ([]vector.Result, error)
-}
-
-// scopeAgreement counts, in one search scope, the questions for which the
-// index returned the same top-k scores as an exact scan. Project "" is the
-// whole index.
-type scopeAgreement struct {
-	Project string
-	Agree   int
-}
-
-// indexAgreement checks the whole index and then each project: a project
-// filter runs after the HNSW scan, so a project can disagree with exact
-// search while the whole index agrees. Fewer than len(cases) means the
-// numbers depend on the index graph, not only on the embeddings and
-// chunking.
-func indexAgreement(ctx context.Context, store exactSearcher, embedder llm.Embedder, cases []Case, k int, projects []string) ([]scopeAgreement, error) {
-	vecs := make([][]float32, len(cases))
-	for i, c := range cases {
-		vec, err := embedder.EmbedQuery(ctx, c.Question)
-		if err != nil {
-			return nil, fmt.Errorf("%q: %w", c.Question, err)
-		}
-		vecs[i] = vec
-	}
-	var out []scopeAgreement
-	for _, project := range append([]string{""}, projects...) {
-		s := scopeAgreement{Project: project}
-		for _, vec := range vecs {
-			got, err := store.Query(ctx, vec, k, project)
-			if err != nil {
-				return nil, err
-			}
-			want, err := store.QueryExact(ctx, vec, k, project)
-			if err != nil {
-				return nil, err
-			}
-			if sameScores(got, want) {
-				s.Agree++
-			}
-		}
-		out = append(out, s)
-	}
-	return out, nil
-}
-
-// agreementReport returns one report row per scope, the whole index
-// first, and a warning for each scope below n / n.
-func agreementReport(k, n int, scopes []scopeAgreement) (rows, warnings []string) {
-	for _, s := range scopes {
-		label := "all"
-		if s.Project != "" {
-			label = "project " + s.Project
-		}
-		rows = append(rows, fmt.Sprintf("| Index matches exact search (top-%d scores), %s | %d / %d |", k, label, s.Agree, n))
-		if diff := n - s.Agree; diff > 0 {
-			noun := "questions"
-			if diff == 1 {
-				noun = "question"
-			}
-			warnings = append(warnings, fmt.Sprintf("**Warning:** searching %s, the index returned different top-%d scores than a sequential scan for %d %s, so the numbers above depend on the index graph, not only on the embeddings and chunking.", label, k, diff, noun))
-		}
-	}
-	return rows, warnings
 }
 
 // printSweep shows how recall@k and abstention trade off as MinScore rises.

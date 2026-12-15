@@ -177,12 +177,3 @@ func counts(ctx context.Context, q querier, project string) (Counts, error) {
 	}
 	return c, err
 }
-
-// Names returns every project name, sorted.
-func (s *Store) Names(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT name FROM projects ORDER BY name`)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
-}

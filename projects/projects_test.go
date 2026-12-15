@@ -171,20 +171,3 @@ func TestCountsReportsNotIndexed(t *testing.T) {
 		t.Errorf("Counts(nope) = %v, want ErrNotFound", err)
 	}
 }
-
-func TestNamesAreSorted(t *testing.T) {
-	s, _ := newStore(t)
-	ctx := context.Background()
-	for _, n := range []string{"std", "app", "lib"} {
-		if err := s.Create(ctx, n); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got, err := s.Names(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"app", "lib", "std"}; !slices.Equal(got, want) {
-		t.Errorf("Names = %v, want %v", got, want)
-	}
-}

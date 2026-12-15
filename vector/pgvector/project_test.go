@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/db/dbtest"
 	"github.com/Hakim-CS/go-docs-rag/vector"
-	"github.com/pgvector/pgvector-go"
 )
 
 // openFresh is a store on a new database of its own (embedding dimension
@@ -109,8 +107,7 @@ func TestReplaceSourceLinksChunksToItsSource(t *testing.T) {
 }
 
 // A project search sees only the project's chunks; "" sees every chunk;
-// an unknown project sees none. The exact path (the eval's ground truth)
-// filters the same way.
+// an unknown project sees none.
 func TestQueryFiltersByProject(t *testing.T) {
 	s := openFresh(t)
 	ctx := context.Background()
@@ -126,55 +123,40 @@ func TestQueryFiltersByProject(t *testing.T) {
 	addProject(t, s, "A", "a.txt")
 	addProject(t, s, "B", "b.txt")
 
-	for _, q := range []struct {
-		name  string
-		query func(context.Context, []float32, int, string) ([]vector.Result, error)
-	}{{"Query", s.Query}, {"QueryExact", s.QueryExact}} {
-		for _, c := range []struct {
-			project string
-			want    []string
-		}{
-			{"A", []string{"a.txt#0"}},
-			{"B", []string{"b.txt#0"}},
-			{"", []string{"a.txt#0", "b.txt#0"}},
-			{"nope", nil},
-		} {
-			got, err := q.query(ctx, vec3(1, 0, 0), 5, c.project)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(ids(got), c.want) {
-				t.Errorf("%s(project %q) = %v, want %v", q.name, c.project, ids(got), c.want)
-			}
+	for _, c := range []struct {
+		project string
+		want    []string
+	}{
+		{"A", []string{"a.txt#0"}},
+		{"B", []string{"b.txt#0"}},
+		{"", []string{"a.txt#0", "b.txt#0"}},
+		{"nope", nil},
+	} {
+		got, err := s.Query(ctx, vec3(1, 0, 0), 5, c.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(got), c.want) {
+			t.Errorf("Query(project %q) = %v, want %v", c.project, ids(got), c.want)
 		}
 	}
 }
 
-// A small project whose chunks are not among the HNSW scan's first
-// ef_search (800) candidates: about 3000 chunks of another project are
-// nearer to the question. The project filter runs after the scan, so
-// without iterative scans the search finds none of them.
+// Search must be exact: the top 5 equal a brute-force cosine computed here,
+// with and without a project.
 //
-// The points are spread evenly over a sphere (a Fibonacci spiral), and
-// the small project gets the ones at distance ranks 3000-3009. With
-// separate tight clusters instead, HNSW kept too few links between them,
-// and the scan missed the small cluster in 2 of 6 index builds whatever
-// the settings.
-// The planner must choose the HNSW index for this to test anything (with
-// few rows it reads the project's chunks through documents_source_id,
-// which is exact), hence 30000 chunks and the EXPLAIN check.
-func TestFilteredQueryFindsSmallProjectFarFromQuery(t *testing.T) {
+// The data is a case an HNSW index gets wrong. 30000 chunks (enough for
+// the planner to prefer such an index) are spread evenly over a sphere (a
+// Fibonacci spiral), and the small project's 10 chunks are inserted first.
+// In an HNSW graph they are the first nodes, the long links to them are
+// pruned as the big project grows, and then no scan reaches them. Adding
+// an approximate index back to documents should fail here.
+func TestQueryMatchesBruteForce(t *testing.T) {
 	s := openFresh(t)
 	ctx := context.Background()
 	addSources(t, s, "big.txt", "small.txt")
-	// Building the graph once after the insert is much faster than
-	// growing it row by row (this test's own database).
-	if _, err := s.pool.Exec(ctx, `DROP INDEX documents_embedding_idx`); err != nil {
-		t.Fatal(err)
-	}
 
 	const n = 30000
-	query := vec3(1, 0, 0)
 	points := make([][]float32, n)
 	golden := math.Pi * (3 - math.Sqrt(5))
 	for i := range n {
@@ -182,20 +164,19 @@ func TestFilteredQueryFindsSmallProjectFarFromQuery(t *testing.T) {
 		r := math.Sqrt(1 - y*y)
 		points[i] = vec3(float32(r*math.Cos(golden*float64(i))), float32(y), float32(r*math.Sin(golden*float64(i))))
 	}
+	far := vec3(1, 0, 0)
 	byDistance := make([]int, n)
 	for i := range byDistance {
 		byDistance[i] = i
 	}
-	// Nearest to the query first: the largest x.
 	slices.SortFunc(byDistance, func(a, b int) int { return cmp.Compare(points[b][0], points[a][0]) })
-	inSmall := map[int]bool{}
-	for _, i := range byDistance[3000:3010] {
-		inSmall[i] = true
-	}
+	// About 3000 chunks of the big project are nearer to far than these.
+	smallRows := byDistance[3000:3010]
+
 	var big, small []vector.Document
 	for i, p := range points {
 		src, docs := "big.txt", &big
-		if inSmall[i] {
+		if slices.Contains(smallRows, i) {
 			src, docs = "small.txt", &small
 		}
 		*docs = append(*docs, vector.Document{
@@ -203,19 +184,10 @@ func TestFilteredQueryFindsSmallProjectFarFromQuery(t *testing.T) {
 			Metadata: map[string]string{"source": src}, Embedding: p,
 		})
 	}
-	// The big project first. Inserted the other way round, the 10 small
-	// chunks are the first nodes of an empty graph, scattered far apart;
-	// HNSW later prunes the long links to them, nothing links to them any
-	// more, and no scan finds them (4 of 4 runs, with a bulk build and
-	// with row-by-row inserts). That is a property of the graph, not of
-	// the filter, and the real-data check measures it.
-	if err := s.ReplaceSource(ctx, "big.txt", big); err != nil {
-		t.Fatal(err)
-	}
 	if err := s.ReplaceSource(ctx, "small.txt", small); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.pool.Exec(ctx, `CREATE INDEX documents_embedding_idx ON documents USING hnsw (embedding vector_cosine_ops)`); err != nil {
+	if err := s.ReplaceSource(ctx, "big.txt", big); err != nil {
 		t.Fatal(err)
 	}
 	addProject(t, s, "big", "big.txt")
@@ -224,39 +196,40 @@ func TestFilteredQueryFindsSmallProjectFarFromQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var plan strings.Builder
-	rows, err := s.pool.Query(ctx, "EXPLAIN "+queryProject, pgvector.NewVector(query), 5, "small")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
+	for _, c := range []struct {
+		name, project string
+		query         []float32
+		docs          []vector.Document
+	}{
+		{"no project, next to a small chunk", "", points[smallRows[5]], append(slices.Clone(big), small...)},
+		{"small project, far from the question", "small", far, small},
+		{"big project", "big", far, big},
+	} {
+		got, err := s.Query(ctx, c.query, 5, c.project)
+		if err != nil {
 			t.Fatal(err)
 		}
-		plan.WriteString(line + "\n")
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(plan.String(), "documents_embedding_idx") {
-		t.Fatalf("the planner did not use the HNSW index, so this test checks nothing:\n%s", plan.String())
-	}
-
-	got, err := s.Query(ctx, query, 5, "small")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := s.QueryExact(ctx, query, 5, "small")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range got {
-		if r.Metadata["source"] != "small.txt" {
-			t.Fatalf("Query(small) returned %s, a chunk of another project", r.ID)
+		var scores []float64
+		for _, r := range got {
+			scores = append(scores, float64(r.Score))
+		}
+		want := bruteForceTop(c.query, c.docs, 5)
+		// Scores, not ids: equal scores are equal results up to ties.
+		if !slices.EqualFunc(scores, want, func(a, b float64) bool { return math.Abs(a-b) < 1e-6 }) {
+			t.Errorf("%s: scores %.6f, want %.6f (got %v)", c.name, scores, want, ids(got))
 		}
 	}
-	if len(got) != 5 || !slices.Equal(ids(got), ids(want)) {
-		t.Fatalf("Query(small) = %v, want the exact top 5 %v", ids(got), ids(want))
+}
+
+// bruteForceTop is the k best cosine similarities of docs to query. All
+// vectors are unit length, so the dot product is the cosine.
+func bruteForceTop(query []float32, docs []vector.Document, k int) []float64 {
+	scores := make([]float64, len(docs))
+	for i, d := range docs {
+		for j := range query {
+			scores[i] += float64(query[j]) * float64(d.Embedding[j])
+		}
 	}
+	slices.SortFunc(scores, func(a, b float64) int { return cmp.Compare(b, a) })
+	return scores[:k]
 }

@@ -417,3 +417,39 @@ func TestMigrationLinksExistingChunksToSources(t *testing.T) {
 		t.Fatalf("chunk → linked source = %v, want %v", got, want)
 	}
 }
+
+// Search must be exact, so an upgrade removes the HNSW index that older
+// versions created, and keeps the chunks.
+func TestMigrationDropsApproximateIndex(t *testing.T) {
+	dsn := dbtest.Fresh(t)
+	conn := connect(t, dsn)
+	ctx := context.Background()
+	dbtest.Exec(t, dsn, append(slices.Clone(dbtest.PreMigrationSchema),
+		`INSERT INTO documents (id, content, metadata, embedding) VALUES ('a.txt#0', 'c', '{"source":"a.txt"}', '[1,2,3]')`)...)
+
+	if err := Migrate(ctx, conn, Params{EmbeddingDim: 3}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := conn.Query(ctx, `
+		SELECT c.relname::text FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_am a ON a.oid = c.relam
+		WHERE i.indrelid = 'documents'::regclass AND a.amname IN ('hnsw', 'ivfflat')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approximate, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(approximate) != 0 {
+		t.Errorf("approximate indexes on documents after the upgrade: %v, want none", approximate)
+	}
+	var chunks int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM documents`).Scan(&chunks); err != nil {
+		t.Fatal(err)
+	}
+	if chunks != 1 {
+		t.Errorf("%d chunks after the upgrade, want 1", chunks)
+	}
+}

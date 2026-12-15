@@ -7,7 +7,8 @@ Every retrieval change in this repo was measured with the eval in [eval.md](eval
 | [Declaration-aware chunking](#change-declaration-aware-chunking-shipped) | Shipped. Recall@5 0.573 → 0.718, MRR +0.123 [+0.036, +0.205], p = 0.005 |
 | [Embedding task prefixes](#experiment-embedding-task-prefixes-no-significant-gain-not-shipped) | Not shipped. No significant gain, twice |
 | [The relevance floor gates the question](#change-the-relevance-floor-gates-the-question-shipped-no-metric-change) | Shipped. No metric change at the shipped floor |
-| [A wider HNSW search, and an index check](#change-a-wider-hnsw-search-and-an-index-check-in-the-report-shipped) | Shipped. Fixed an eval whose numbers depended on the index |
+| [A wider HNSW search, and an index check](#change-a-wider-hnsw-search-and-an-index-check-in-the-report-shipped) | Shipped, later replaced by exact search. Fixed an eval whose numbers depended on the index |
+| [Exact search, no HNSW index](#change-exact-search-no-hnsw-index-shipped) | Shipped. With five projects in one table, HNSW matched exact search for 152 of 232 questions; now 232 |
 | [Hybrid full-text + vector search](#experiment-hybrid-full-text--vector-search-no-significant-gain-not-shipped) | Not shipped. Failed its ship rule |
 | [Hybrid search, second attempt](#experiment-hybrid-search-second-attempt-no-gain-not-shipped) | Not shipped. Failed its ship rule |
 
@@ -77,6 +78,8 @@ Reproduce with `go run ./cmd/eval -out a.json` on a build before and after the c
 
 ## Change: a wider HNSW search, and an index check in the report (shipped)
 
+**Replaced.** This held for one project of 1,923 chunks. On a larger table it did not, and the index and the report row are gone: see [the next section](#change-exact-search-no-hnsw-index-shipped).
+
 The same retrieval code gave recall@5 0.709 in one session and 0.718 in another. The cause was the index, not the model. Postgres chooses between a sequential scan (exact) and the HNSW index (approximate) by estimated cost, and a sequential scan looks dearer as the table fills with dead rows from re-ingests. At pgvector's default `ef_search` of 40, the index then returned a different top-5 than exact search for 7–10% of the questions. With the index forced on, across seven index states (fresh builds in shuffled order, churn, `REINDEX`), the number of questions out of 147 whose top-5 matched exact search was 132–136 at ef 40, 142–146 at 100, 146–147 at 200 and 147 in every state at 400, 800 and 1000. The store now runs every connection with `hnsw.ef_search` 800: twice the smallest value that matched everywhere, a rule written down before the measurement. It costs about 1.2 ms more per query on the index path (0.6–0.8 ms → 1.9–2.4 ms).
 
 One database, deliberately churned (40 rounds of deleting and re-inserting 30% of the chunks), three builds, no floor:
@@ -90,6 +93,32 @@ One database, deliberately churned (40 rounds of deleting and re-inserting 30% o
 At the shipped floor the old build reported abstention 0.667 on that database; the truth is 0.500. On a fresh index nothing changes: ef 40 → 800 gives 0 flips either way. The report now has a row, `Index matches exact search (top-5 scores)`, that compares the index with a sequential scan for every question and prints a warning under the table when they differ (ef 40 on the churned database: 131 of 147; the shipped build: 147 of 147).
 
 What moved in the published numbers: abstention 0.533 → 0.500 (15 of 30 refused, 4 of the 18 near-domain questions), AUC 0.977 → 0.972, and `eval/baseline.json` was re-written (only abstention changed). The committed baseline failed its own gate on every fresh index. This was checked on one 1,923-chunk corpus; on a much larger one the planner uses the index, so re-run the check there.
+
+## Change: exact search, no HNSW index (shipped)
+
+When one table holds the docs of several projects, a search must still return the true top 5. The rule was written down before the first run: for all 232 eval questions, the top-5 scores must equal exact search, for the whole table and for each project. If a row fails, double `hnsw.max_scan_tuples` up to 640,000; if nothing passes, stop. (Whether the hits answer the question doesn't matter here, only whether they are the nearest.)
+
+The data was real: the standard library, then four projects pushed with `rag push`: `google/uuid`, `spf13/cobra`, this repo's 17 dependency packages, and last a large one (the AWS EC2 client, its types, and the Kubernetes core API).
+
+**With 6,572 chunks (without the large project) every row passed, but for the wrong reason.** Postgres had used the HNSW index for 0 searches: it read the chunks and sorted them, which is exact. So the same index was also measured with the planner forced onto HNSW, and then again with the large project added:
+
+| Scope | Chunks | HNSW build, as Postgres planned it | Same build, forced onto HNSW | Exact search (shipped) | Median time before → after |
+| --- | ---: | ---: | ---: | ---: | --- |
+| All | 26,583 | **152 / 232** | 152 / 232 | 232 / 232 | 5 → 54 ms |
+| Large project | 20,011 | 232 / 232 | 140 / 232 | 232 / 232 | 47 → 42 ms |
+| This repo's dependencies | 4,391 | 232 / 232 | 140 / 232 | 232 / 232 | 10 → 10 ms |
+| Standard library | 1,923 | 232 / 232 | 153 / 232 | 232 / 232 | 5 → 5 ms |
+| `spf13/cobra` | 188 | 232 / 232 | 89 / 232 | 232 / 232 | 1 → 1 ms |
+| `google/uuid` | 70 | 232 / 232 | 136 / 232 | 232 / 232 | under 1 ms |
+
+- **It lost answers, not only rank order.** Searching everything, no floor, the right passage was in the top 5 for 114 of the 202 in-scope questions with HNSW and for 163 with exact search. The first graph was measured as totals only. On a rebuilt graph the questions were paired: 128 → 163, +35 −0 (McNemar p < 0.001).
+- **The projects passed because of the planner's choice.** Nothing guarantees it. In a synthetic test (30,000 chunks) Postgres chose HNSW for a 10-chunk project, and the search returned 3 hits instead of 5.
+- **No setting fixed it.** `max_scan_tuples` from 40,000 to 640,000: 152 every time. `ef_search` 1000, the maximum: 165. `REINDEX`: 139. Larger graphs (`m` / `ef_construction`): 205 at 16 / 256, 209 at 32 / 256, 218 at 48 / 400. Iterative scans do return five hits, but not the nearest five.
+- **Cause.** Not unreachable chunks: a scan without limits reached 26,581 of the 26,583. The search seems to end inside the large packages before it gets to the small one that holds the answer. One likely reason is that every chunk starts with its package line, so each package forms a tight group; that was not tested.
+
+So migration 6 drops the index, and the `ef_search` and `iterative_scan` settings are gone. The "exact" column above was checked against a cosine computed in Go from the stored vectors, not against the same SQL; the same check gives 162 / 232 when an HNSW index is put back. The eval did not change (0 flips on 232 questions), because on 1,923 chunks Postgres was already reading them all.
+
+**The cost** is time that grows with the chunks in scope, and CPU: searching all 26,583 chunks with 16 searches at once takes 149 ms (median), about 100 searches per second on a 20-thread laptop. At a few hundred thousand chunks in one scope this choice should be measured again.
 
 ## Experiment: hybrid full-text + vector search (no significant gain, not shipped)
 

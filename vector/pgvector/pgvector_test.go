@@ -155,14 +155,14 @@ func TestSchemeErrRejectsMixedIndex(t *testing.T) {
 	}
 }
 
-// QueryExact is the eval's ground truth, so it must return the true nearest
-// neighbours in order. The oracle is cosine similarity computed here: chunk i
+// Query returns the true nearest neighbours in order, with cosine
+// similarity as the score. The oracle is cosine similarity computed here: chunk i
 // points (1, 0.1i, 0, ...), so a smaller i is closer to the query (1, 0, ...)
 // and every corpus row in a shared database is far behind them.
-func TestQueryExactReturnsTrueNearestNeighbours(t *testing.T) {
+func TestQueryReturnsTrueNearestNeighbours(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
-	const src = "__test_exact__.txt"
+	const src = "__test_nearest__.txt"
 	cleanupSource(t, s, src)
 
 	var docs []vector.Document
@@ -178,7 +178,7 @@ func TestQueryExactReturnsTrueNearestNeighbours(t *testing.T) {
 	query := make([]float32, testDim)
 	query[0] = 1
 
-	got, err := s.QueryExact(ctx, query, 5, "")
+	got, err := s.Query(ctx, query, 5, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,9 +200,6 @@ func TestQueryExactReturnsTrueNearestNeighbours(t *testing.T) {
 	}
 }
 
-// pgvector's default hnsw.ef_search of 40 let HNSW miss the true nearest
-// neighbour for some questions (see README), so every connection in the
-// pool must search wider.
 func TestPingReachesTheDatabase(t *testing.T) {
 	s := openTest(t)
 	if err := s.Ping(context.Background()); err != nil {

@@ -1,6 +1,6 @@
 // Package pgvector implements vector.Store on Postgres with the
-// pgvector extension: one documents table, an HNSW cosine index, and
-// JSONB metadata. The schema comes from the db package's migrations;
+// pgvector extension: one documents table with JSONB metadata, searched
+// exactly (there is no vector index). The schema comes from the db package's migrations;
 // the embedding dimension is baked into the column type, so changing
 // models means a new database.
 package pgvector
@@ -83,43 +83,6 @@ func ReplaceSourceTx(ctx context.Context, tx pgx.Tx, source string, docs []vecto
 	return nil
 }
 
-// Query returns the topK rows by cosine similarity (1 - cosine distance),
-// from the project's sources when project is not "". ORDER BY uses the
-// same <=> operator the HNSW index was built for, so the planner can use
-// the index. The HNSW scan applies the project filter to the rows it
-// finds; db.Open turns on iterative scans so a small project still gets
-// topK rows.
-func (s *Store) Query(ctx context.Context, embedding []float32, topK int, project string) ([]vector.Result, error) {
-	if topK <= 0 {
-		return nil, nil
-	}
-	return topByCosine(ctx, s.pool, embedding, topK, project)
-}
-
-// QueryExact is Query without the HNSW index: a sequential scan (or, with
-// a project, a scan of the project's chunks through documents_source_id),
-// which cannot miss a neighbour. Eval-only: it checks that retrieval does
-// not depend on how the index was built.
-func (s *Store) QueryExact(ctx context.Context, embedding []float32, topK int, project string) ([]vector.Result, error) {
-	if topK <= 0 {
-		return nil, nil
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SET LOCAL enable_indexscan = off"); err != nil {
-		return nil, err
-	}
-	return topByCosine(ctx, tx, embedding, topK, project)
-}
-
-// querier is what a pool and a transaction have in common.
-type querier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-}
-
 // The project search is a statement of its own, not an optional condition
 // in one statement: a prepared statement may get one generic plan, and one
 // plan can't be right for both "every chunk" and "a few sources".
@@ -140,15 +103,23 @@ const (
 		LIMIT $2`
 )
 
-func topByCosine(ctx context.Context, q querier, embedding []float32, topK int, project string) ([]vector.Result, error) {
+// Query returns the topK rows by cosine similarity (1 - cosine distance),
+// from the project's sources when project is not "". It compares the
+// question with every chunk in scope, so no nearer chunk is missed and the
+// time grows with the number of chunks. An HNSW index was faster but lost
+// answers when one table held several projects (docs/experiments.md).
+func (s *Store) Query(ctx context.Context, embedding []float32, topK int, project string) ([]vector.Result, error) {
+	if topK <= 0 {
+		return nil, nil
+	}
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if project == "" {
-		rows, err = q.Query(ctx, queryAll, pgvector.NewVector(embedding), topK)
+		rows, err = s.pool.Query(ctx, queryAll, pgvector.NewVector(embedding), topK)
 	} else {
-		rows, err = q.Query(ctx, queryProject, pgvector.NewVector(embedding), topK, project)
+		rows, err = s.pool.Query(ctx, queryProject, pgvector.NewVector(embedding), topK, project)
 	}
 	if err != nil {
 		return nil, err

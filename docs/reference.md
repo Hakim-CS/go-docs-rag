@@ -33,15 +33,24 @@ The schema is versioned SQL in `db/migrations/`, embedded in the binary. At star
 
 Tables:
 
-- `documents`: one row per chunk: text, JSONB metadata (`source`, `embed_scheme`, `content_sha256`, ...) and the embedding, with an HNSW index. `source_id` links the chunk to its `sources` row (deleting the source deletes its chunks); it is empty for images, which are indexed without the queue.
+- `documents`: one row per chunk: text, JSONB metadata (`source`, `embed_scheme`, `content_sha256`, ...) and the embedding. `source_id` links the chunk to its `sources` row (deleting the source deletes its chunks); it is empty for images, which are indexed without the queue.
 - `sources`: one row per indexed document (a corpus file, an upload or a pushed package), by unique `name`. `module_path`, `module_version` and `package_path` are set for a pushed package and empty for the rest. `raw_text` keeps the text, so a new embedding model can re-index it without the original file. `content_sha256` (hex SHA-256 of the text) is the version wanted; `embed_scheme`, `chunks` and `indexed_at` describe the stored chunks. `status` is `queued`, `indexed` or `failed`, with `last_error`.
 - `projects` and `project_sources`: a project is a named set of sources (a team's dependencies, or the standard library). A source can be in many projects; its chunks are stored once. Names are 1 to 64 letters, digits, `.`, `_` or `-`, starting with a letter or digit. A project's set is replaced whole, in one transaction: if any name has no source, nothing changes.
 - `api_keys`: one row per API key (see [API keys](#api-keys)): `name`, `scope`, `prefix` (the key's first 12 characters), the key's SHA-256, `created_at`, `last_used_at` and `revoked_at`. The key itself is not stored. The eval's reset of its database keeps this table.
 - `index_jobs`: the indexing queue. `status` is `queued`, `running`, `done`, `failed` or `superseded`, with `attempts`, `last_error`, `run_after` (retry backoff), `lease_until` and `worker_id`. A source has at most one queued job (a partial unique index); a running job may exist next to it.
 
-Enqueueing a text for a source does one of three things, in one transaction with the source row locked: nothing, if that text is already indexed with the current embedding scheme; return the job already queued or running for that text; or store the text and queue a job (a queued job is reused, because a job reads the newest text when it starts). Names are 1 to 512 bytes of UTF-8 without NUL; `@` is kept for [pushed packages](#pushing-package-docs), so a seeded or watched file with `@` in its name is refused: the app logs an error and leaves the file where it is. the text must be UTF-8 without NUL and not blank.
+Enqueueing a text for a source does one of three things, in one transaction with the source row locked: nothing, if that text is already indexed with the current embedding scheme; return the job already queued or running for that text; or store the text and queue a job (a queued job is reused, because a job reads the newest text when it starts). Names are 1 to 512 bytes of UTF-8 without NUL; `@` is kept for [pushed packages](#pushing-package-docs), so a seeded or watched file with `@` in its name is refused: the app logs an error and leaves the file where it is. The text must be UTF-8 without NUL and not blank.
 
-Search can be limited to one project. Every connection searches the HNSW index with `hnsw.ef_search` 800 and `hnsw.iterative_scan` `strict_order`. The index finds its nearest candidates first and the project filter runs on them, so a project with few chunks among them would get fewer than k hits. An iterative scan keeps going until k rows pass the filter, up to `hnsw.max_scan_tuples` (pgvector's default, 20,000 tuples), and keeps them in distance order. For a small project the planner often skips the HNSW index and reads the project's chunks directly, which is exact.
+Search can be limited to one project. It is exact: the question is compared with every chunk in scope (the project's chunks, or all of them without a project), so no nearer chunk is missed. There is no vector index: migration 6 dropped the HNSW index, because it [lost answers](experiments.md#change-exact-search-no-hnsw-index-shipped) once several projects shared the table.
+
+The time grows with the number of chunks in scope. Median, database only, 768 dimensions, on a 20-thread laptop CPU:
+
+| Chunks in scope | 1 search at a time | 16 at once |
+| ---: | ---: | ---: |
+| 1,923 | 4.5 ms | 10.7 ms (about 1,380 searches/s) |
+| 4,391 | 9.6 ms | not measured |
+| 20,011 | 42 ms | not measured |
+| 26,583 | 54 ms | 149 ms (about 100 searches/s) |
 
 Upgrading a database from before `sources` existed (migration 2) adds one `indexed` row per source already in `documents`, so nothing is re-embedded. The hash and scheme are copied only when all of a source's chunks agree on them; otherwise they stay empty and the next enqueue re-indexes that source. `raw_text` stays empty until the same text is enqueued again. Migration 3 links the chunks already stored to their `sources` row by name.
 

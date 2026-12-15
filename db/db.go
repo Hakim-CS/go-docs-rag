@@ -12,24 +12,8 @@ import (
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
 )
 
-// efSearch is hnsw.ef_search on every connection. pgvector's default of 40
-// returned a different top-5 than exact search for 7-10% of the eval
-// questions whenever the index was used, and which questions changed with
-// how the graph was built. 400 matched exact search on every index state
-// tried; 800 keeps a margin. See README.
-const efSearch = 800
-
-// iterativeScan is hnsw.iterative_scan on every connection. An HNSW scan
-// applies a WHERE clause (the project filter) after it has found its
-// ef_search candidates, so a project with few chunks among them could get
-// fewer than k rows. An iterative scan keeps scanning until k rows pass the
-// filter (or hnsw.max_scan_tuples is reached); strict_order keeps them in
-// exact distance order. pgvector 0.8 has it off by default.
-const iterativeScan = "strict_order"
-
 // Open migrates the database at dsn and returns a pool whose connections
-// all know the vector type and search the HNSW index with efSearch and
-// iterativeScan.
+// all know the vector type.
 func Open(ctx context.Context, dsn string, embeddingDim int) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -50,11 +34,7 @@ func Open(ctx context.Context, dsn string, embeddingDim int) (*pgxpool.Pool, err
 	}
 
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if err := pgxvec.RegisterTypes(ctx, conn); err != nil {
-			return err
-		}
-		_, err := conn.Exec(ctx, fmt.Sprintf("SET hnsw.ef_search = %d; SET hnsw.iterative_scan = %s", efSearch, iterativeScan))
-		return err
+		return pgxvec.RegisterTypes(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
