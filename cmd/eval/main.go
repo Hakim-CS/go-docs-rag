@@ -177,7 +177,7 @@ func run(o options) error {
 	// project filter, so CI tests that path too.
 	project := cfg.SeedProject
 	if !o.skipIngest {
-		if err := indexCorpus(ctx, o.corpus, project, pool, embedder, store); err != nil {
+		if err := indexCorpus(ctx, o.corpus, project, pool, embedder); err != nil {
 			return err
 		}
 	}
@@ -322,11 +322,10 @@ func checkLabels(cases []Case, corpusDir string) error {
 }
 
 // indexCorpus empties the eval database and indexes every corpus file
-// into project. The queue creates each file's sources row, as in the app,
-// but the file is chunked and embedded here (ProcessFile, the workers'
-// prepare step), so the eval needs no workers. The queued jobs stay;
-// nothing runs them.
-func indexCorpus(ctx context.Context, dir, project string, pool *pgxpool.Pool, embedder llm.Embedder, store *pgvector.Store) error {
+// into project. Each file goes through the queue, as in the app, but its
+// job runs here (ingest.IndexNext), so the eval needs no workers and
+// stops at the first error.
+func indexCorpus(ctx context.Context, dir, project string, pool *pgxpool.Pool, embedder llm.Embedder) error {
 	if err := db.Reset(ctx, pool); err != nil {
 		return err
 	}
@@ -341,17 +340,16 @@ func indexCorpus(ctx context.Context, dir, project string, pool *pgxpool.Pool, e
 		if e.IsDir() || !ingest.IsSupported(e.Name()) {
 			continue
 		}
-		path := filepath.Join(dir, e.Name())
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
 			return err
 		}
 		if _, err := queue.Enqueue(ctx, e.Name(), string(raw)); err != nil {
 			return fmt.Errorf("enqueue %s: %w", e.Name(), err)
 		}
-		n, err := ingest.ProcessFile(ctx, path, ingest.Options{}, embedder, store)
+		n, err := ingest.IndexNext(ctx, queue, embedder)
 		if err != nil {
-			return fmt.Errorf("ingest %s: %w", e.Name(), err)
+			return err
 		}
 		total += n
 		names = append(names, e.Name())

@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"github.com/Hakim-CS/go-docs-rag/db"
+	"github.com/Hakim-CS/go-docs-rag/db/dbtest"
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/Hakim-CS/go-docs-rag/rag"
 	"github.com/Hakim-CS/go-docs-rag/vector"
+	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
 	"math"
 	"os"
 	"path/filepath"
@@ -284,5 +288,54 @@ func TestAgreementRowsCoverEveryScope(t *testing.T) {
 	}
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "project std") || !strings.Contains(warnings[0], "1 question") {
 		t.Errorf("warnings = %q, want one naming project std and 1 question", warnings)
+	}
+}
+
+// flatEmbedder gives every text the same vector.
+type flatEmbedder struct{}
+
+func (flatEmbedder) EmbedDocuments(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{1, 0, 0}
+	}
+	return out, nil
+}
+func (flatEmbedder) EmbedQuery(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0}, nil
+}
+func (flatEmbedder) Scheme() string { return "flat|" }
+
+// The eval leaves the database as the app's workers would: every source
+// indexed, its chunks findable through the project, and no job waiting.
+func TestIndexCorpusLeavesEverySourceIndexed(t *testing.T) {
+	ctx := context.Background()
+	pool, err := db.Open(ctx, dbtest.Fresh(t), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	dir := t.TempDir()
+	for name, text := range map[string]string{"a.txt": "alpha text", "b.txt": "beta text"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := pgvector.New(pool)
+
+	if err := indexCorpus(ctx, dir, "std", pool, flatEmbedder{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if c, err := projects.New(pool).Counts(ctx, "std"); err != nil || c != (projects.Counts{Sources: 2}) {
+		t.Errorf("Counts = %+v, %v; want 2 sources, 0 not indexed", c, err)
+	}
+	var waiting int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM index_jobs WHERE status <> 'done'`).Scan(&waiting); err != nil || waiting != 0 {
+		t.Errorf("%d jobs not done (%v), want 0", waiting, err)
+	}
+	hits, err := store.Query(ctx, []float32{1, 0, 0}, 5, "std")
+	if err != nil || len(hits) != 2 {
+		t.Errorf("Query = %+v, %v; want one chunk per file", hits, err)
 	}
 }

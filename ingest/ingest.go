@@ -12,7 +12,6 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/vector"
 	"maps"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -38,23 +37,8 @@ type Options struct {
 	ChunkOverlap int
 }
 
-// ProcessFile reads path and indexes it under its base name, at once and
-// without the queue. The eval uses it to build its own index; the app
-// enqueues instead (Seed, Watch, upload), and its workers call prepare,
-// the same chunk and embed step.
-func ProcessFile(ctx context.Context, path string, opts Options, embedder llm.Embedder, store vector.Store) (int, error) {
-	if !IsSupported(path) {
-		return 0, fmt.Errorf("unsupported format: %s", filepath.Ext(path))
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return 0, fmt.Errorf("read: %w", err)
-	}
-	return index(ctx, filepath.Base(path), string(raw), nil, opts, embedder, store)
-}
-
-// index is the shared chunk → embed → replace pipeline for text and
-// image descriptions. extra is merged into every chunk's metadata.
+// index chunks, embeds and writes source at once, without the queue
+// (image descriptions). extra is merged into every chunk's metadata.
 func index(ctx context.Context, source, text string, extra map[string]string, opts Options, embedder llm.Embedder, store vector.Store) (int, error) {
 	if store == nil {
 		return 0, errors.New("embedder and vector store are required")
@@ -70,7 +54,7 @@ func index(ctx context.Context, source, text string, extra map[string]string, op
 }
 
 // prepare chunks and embeds text into the documents of source. It is the
-// one chunk → embed path: the eval (through index) and the queue's
+// one chunk → embed path: the eval (through IndexNext) and the queue's
 // workers both use it, so the eval measures what the workers store.
 func prepare(ctx context.Context, source, text string, extra map[string]string, opts Options, embedder llm.Embedder) ([]vector.Document, error) {
 	if embedder == nil {

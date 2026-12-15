@@ -423,3 +423,44 @@ func TestWorkerCountsJobResults(t *testing.T) {
 		t.Fatalf("index_chunks_embedded_total = %v, want 2 (a.txt and the superseded b.txt)", got)
 	}
 }
+
+func TestIndexNextCompletesTheJob(t *testing.T) {
+	q := newFakeQueue(&jobs.Job{ID: 7, Name: "a.txt", Text: "hello world"})
+	n, err := IndexNext(context.Background(), q, quickEmbed)
+	if err != nil || n != 1 {
+		t.Fatalf("IndexNext = %d, %v; want 1 chunk", n, err)
+	}
+	if docs := q.completed[7]; len(docs) != 1 || docs[0].ID != "a.txt#0" || docs[0].Content != "hello world" {
+		t.Fatalf("completed with %+v, want the chunk of a.txt", docs)
+	}
+}
+
+// Its caller needs a whole index, so anything short of a written source
+// is an error: nothing is skipped or left for a retry.
+func TestIndexNextReportsWhatItDidNotWrite(t *testing.T) {
+	job := func() *jobs.Job { return &jobs.Job{ID: 7, Name: "a.txt", Text: "hello world"} }
+	down := embedFunc(func(context.Context, []string) ([][]float32, error) { return nil, errors.New("embedder down") })
+
+	superseded := newFakeQueue(job())
+	superseded.written = false
+	claimFails := newFakeQueue(job())
+	claimFails.claimErrs = []error{errors.New("database down")}
+	embedFails := newFakeQueue(job())
+
+	for name, c := range map[string]struct {
+		q     *fakeQueue
+		embed embedFunc
+	}{
+		"nothing queued":            {newFakeQueue(), quickEmbed},
+		"claim fails":               {claimFails, quickEmbed},
+		"embedder fails":            {embedFails, down},
+		"newer text queued already": {superseded, quickEmbed},
+	} {
+		if n, err := IndexNext(context.Background(), c.q, c.embed); err == nil {
+			t.Errorf("%s: IndexNext = %d, nil; want an error", name, n)
+		}
+	}
+	if len(embedFails.completed) != 0 {
+		t.Errorf("completed %v after a failed embedding, want nothing written", embedFails.completed)
+	}
+}

@@ -235,3 +235,32 @@ func (w *Worker) fail(ctx context.Context, job *jobs.Job, cause error, started t
 		log.Warn("index job will be retried", "duration_ms", ms, "result", "retry", "err", cause)
 	}
 }
+
+// indexNextLease is never renewed, so it outlasts any single source.
+const indexNextLease = time.Hour
+
+// IndexNext runs the next queued job in the caller and returns its number
+// of chunks. It is a Worker for one job that reports errors instead of
+// retrying them: the eval builds its index with it, through the same
+// steps as the app, and must stop when a source is not written.
+func IndexNext(ctx context.Context, q JobQueue, embedder llm.Embedder) (int, error) {
+	job, err := q.Claim(ctx, "index-next", indexNextLease)
+	if err != nil {
+		return 0, err
+	}
+	if job == nil {
+		return 0, errors.New("no index job to run")
+	}
+	docs, err := prepare(ctx, job.Name, job.Text, nil, Options{}, embedder)
+	if err != nil {
+		return 0, fmt.Errorf("index %s: %w", job.Name, err)
+	}
+	written, err := q.Complete(ctx, job, docs)
+	if err != nil {
+		return 0, fmt.Errorf("index %s: %w", job.Name, err)
+	}
+	if !written {
+		return 0, fmt.Errorf("index %s: a newer text was queued meanwhile", job.Name)
+	}
+	return len(docs), nil
+}
