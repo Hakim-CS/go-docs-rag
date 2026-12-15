@@ -264,7 +264,7 @@ Replace `<commit>` with a full commit hash of this repository: the step holds a 
 
 ## Tests
 
-CI runs four jobs on every push and pull request: `test` (gofmt, vet, race tests, the Postgres tests), `lint` (golangci-lint v2.15.0, standard linters, config in `.golangci.yml`), `docker` (builds the image, checks `/healthz` and `/chat`, and that `docker stop` exits 0) and `eval` (the retrieval gate). The Makefile runs the same checks locally:
+CI runs four jobs on every push and pull request: `test` (gofmt, vet, race tests, the Postgres tests), `lint` (golangci-lint v2.15.0, standard linters, config in `.golangci.yml`), `docker` (the image, end to end; see below) and `eval` (the retrieval gate). The Makefile runs the same checks locally:
 
 ```sh
 make test     # gofmt (tracked files), go vet, go test -race
@@ -277,5 +277,7 @@ go test -race ./...
 # include the Postgres integration test:
 TEST_DATABASE_URL=postgres://rag:eval@localhost:5433/rag_eval?sslmode=disable go test ./...
 ```
+
+The `docker` job builds the image and runs it with Postgres and Ollama. It checks that the server gets ready and that search without a key answers 401. Then it creates a key with `rag admin create-key` and a project, pushes the dependency docs of the small module in `push/testdata/app` with `rag push`, and waits up to about two minutes until they are indexed. The top search hit must be the right function. At the end `docker stop` must exit 0. When a step fails, the job prints the server log.
 
 The migration tests create and drop their own databases on that server, so its user needs `CREATEDB` (the compose and CI users are superusers).
