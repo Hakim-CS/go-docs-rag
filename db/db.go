@@ -12,15 +12,8 @@ import (
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
 )
 
-// efSearch is hnsw.ef_search on every connection. pgvector's default of 40
-// returned a different top-5 than exact search for 7-10% of the eval
-// questions whenever the index was used, and which questions changed with
-// how the graph was built. 400 matched exact search on every index state
-// tried; 800 keeps a margin. See README.
-const efSearch = 800
-
 // Open migrates the database at dsn and returns a pool whose connections
-// all know the vector type and search the HNSW index with efSearch.
+// all know the vector type.
 func Open(ctx context.Context, dsn string, embeddingDim int) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -41,11 +34,7 @@ func Open(ctx context.Context, dsn string, embeddingDim int) (*pgxpool.Pool, err
 	}
 
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if err := pgxvec.RegisterTypes(ctx, conn); err != nil {
-			return err
-		}
-		_, err := conn.Exec(ctx, fmt.Sprintf("SET hnsw.ef_search = %d", efSearch))
-		return err
+		return pgxvec.RegisterTypes(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

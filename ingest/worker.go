@@ -149,7 +149,7 @@ func (w *Worker) run(ctx context.Context, job *jobs.Job) {
 		w.extend(jobCtx, job, cancelJob, &lost, log)
 	}()
 
-	docs, err := prepare(jobCtx, job.Name, job.Text, nil, Options{}, w.embedder)
+	docs, err := prepare(jobCtx, job.Name, job.Text, packageMetadata(job.Pkg), Options{}, w.embedder)
 	cancelJob()
 	<-extending
 	if err == nil {
@@ -234,4 +234,42 @@ func (w *Worker) fail(ctx context.Context, job *jobs.Job, cause error, started t
 		w.metrics.finish("retry", d)
 		log.Warn("index job will be retried", "duration_ms", ms, "result", "retry", "err", cause)
 	}
+}
+
+// indexNextLease is never renewed, so it outlasts any single source.
+const indexNextLease = time.Hour
+
+// IndexNext runs the next queued job in the caller and returns its number
+// of chunks. It is a Worker for one job that reports errors instead of
+// retrying them: the eval builds its index with it, through the same
+// steps as the app, and must stop when a source is not written.
+func IndexNext(ctx context.Context, q JobQueue, embedder llm.Embedder) (int, error) {
+	job, err := q.Claim(ctx, "index-next", indexNextLease)
+	if err != nil {
+		return 0, err
+	}
+	if job == nil {
+		return 0, errors.New("no index job to run")
+	}
+	docs, err := prepare(ctx, job.Name, job.Text, packageMetadata(job.Pkg), Options{}, embedder)
+	if err != nil {
+		return 0, fmt.Errorf("index %s: %w", job.Name, err)
+	}
+	written, err := q.Complete(ctx, job, docs)
+	if err != nil {
+		return 0, fmt.Errorf("index %s: %w", job.Name, err)
+	}
+	if !written {
+		return 0, fmt.Errorf("index %s: a newer text was queued meanwhile", job.Name)
+	}
+	return len(docs), nil
+}
+
+// packageMetadata records a pushed package's fields on its chunks, so
+// search returns them without a join. A file has none.
+func packageMetadata(p jobs.Package) map[string]string {
+	if p == (jobs.Package{}) {
+		return nil
+	}
+	return map[string]string{"module": p.Module, "version": p.Version, "package": p.Path}
 }

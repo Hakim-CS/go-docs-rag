@@ -8,7 +8,7 @@
 
 Ask a question about the Go standard library and get an answer drawn from the real package docs (`go doc -all` for 25 packages), with the source file cited, or a plain "the docs don't cover this" when nothing relevant is found. Written in Go on PostgreSQL + pgvector. It works with any OpenAI-compatible model server (Ollama by default).
 
-The main part is the eval. 232 hand-labelled questions run through the same retriever the app uses, on every pull request. CI fails if recall, MRR or abstention drops below the committed baseline. A change counts as an improvement only when a paired test (McNemar, bootstrap CI) supports it. Of the six retrieval changes tested so far, three were not shipped because the paired test did not support them.
+The main part is the eval. 232 hand-labelled questions run through the same retriever the app uses, on every pull request. CI fails if recall, MRR or abstention drops below the committed baseline. A change counts as an improvement only when a paired test (McNemar, bootstrap CI) supports it. Of the seven retrieval changes tested so far, three were not shipped because the paired test did not support them.
 
 ## Results
 
@@ -23,6 +23,8 @@ Where it still fails:
 - **Ranking.** 31 of the 36 misses find the right file but rank the wrong passage first.
 - **Near-domain refusal.** Only 4 of 18 questions about libraries the docs don't cover (errgroup, YAML, bcrypt) are refused. They score as close to the docs as real questions do.
 
+Search was also checked on a larger table: five real projects, 26,583 chunks, four of them pushed with `rag push`. For all 232 questions the top-5 scores equal a brute-force calculation, in each project and in the whole table. Searching the whole table takes 54 ms ([details](docs/experiments.md#change-exact-search-no-hnsw-index-shipped)).
+
 Full tables, per-slice numbers and the relevance-floor trade-off: [docs/eval.md](docs/eval.md).
 
 ## How it works
@@ -33,7 +35,7 @@ flowchart LR
         corpus["corpus/*.txt<br/>go doc -all, 25 packages"] --> chunk["Chunk: one per declaration,<br/>each led by its package line"]
         upload["Uploads<br/>.txt, .md, images"] --> chunk
         chunk --> embed["Embed<br/>nomic-embed-text"]
-        embed --> db[("Postgres + pgvector<br/>HNSW cosine index")]
+        embed --> db[("Postgres + pgvector<br/>exact cosine search")]
     end
 
     subgraph query ["Query"]
@@ -58,19 +60,20 @@ flowchart LR
 ```
 
 - **Chunking.** `go doc` output is split into one chunk per declaration, and every chunk starts with the `package x // import "x"` line. This one change took Recall@5 from 0.573 to 0.718. Other text (uploads, notes) uses ~1000-byte windows.
-- **Store.** One Postgres table with an HNSW cosine index and JSONB metadata. The index is searched with `hnsw.ef_search` 800, so it returns the same top-5 as an exact scan; every eval report checks this. Re-ingesting a file replaces its chunks in one transaction, so a failed embed leaves the old version intact.
+- **Store.** One Postgres table with pgvector embeddings and JSONB metadata. Search is exact: it compares the question with every chunk in scope, so it never misses a nearer one. An HNSW index was faster but [lost answers](docs/experiments.md#change-exact-search-no-hnsw-index-shipped) once several projects shared the table. Re-ingesting a file replaces its chunks in one transaction, so a failed embed leaves the old version intact.
 - **Relevance floor.** If even the best chunk scores below 0.55, the model gets no excerpts and the system prompt tells it to say the docs don't cover the question. The model is asked to cite source files; the citations are not yet verified (see [Roadmap](#roadmap)).
 - **Providers.** Any OpenAI-compatible endpoint (Ollama, OpenAI, LM Studio, vLLM). Chat and embeddings can point at different hosts.
 - **Interfaces.** Terminal REPL, web chat with SSE streaming at `/chat`, document and image upload, `/healthz` and `/readyz`.
 
 ## What was tried
 
-Each change was compared question by question with the build before it. The two hybrid attempts and the `ef_search` value had their decision rule written down before the first run.
+Each change was compared question by question with the build before it. The two hybrid attempts, the `ef_search` value and the exact-search check had their decision rule written down before the first run.
 
 | Change | Result | Shipped |
 | --- | --- | :---: |
 | [Declaration-aware chunking](docs/experiments.md#change-declaration-aware-chunking-shipped) | Recall@5 0.573 → 0.718, MRR +0.123 [95% CI +0.036, +0.205], McNemar p = 0.005 | Yes |
-| [Wider HNSW search + index check](docs/experiments.md#change-a-wider-hnsw-search-and-an-index-check-in-the-report-shipped) | The eval's numbers depended on the index: on a churned database the old setting lost 11 hits against exact search (p = 0.001). Now 1 | Yes |
+| [Wider HNSW search + index check](docs/experiments.md#change-a-wider-hnsw-search-and-an-index-check-in-the-report-shipped) | The eval's numbers depended on the index: on a churned database the old setting lost 11 hits against exact search (p = 0.001). Now 1 | Replaced by exact search |
+| [Exact search, no HNSW index](docs/experiments.md#change-exact-search-no-hnsw-index-shipped) | Five real projects in one table, 26,583 chunks: searching all of them with HNSW matched exact search for 152 of 232 questions. Now 232 / 232 for all and for each project, +35 −0 answers found (p < 0.001) | Yes |
 | [Floor gates the question, not each hit](docs/experiments.md#change-the-relevance-floor-gates-the-question-shipped-no-metric-change) | No metric change at 0.55. Keeps low-cosine keyword hits for hybrid search | Yes |
 | [Embedding task prefixes](docs/experiments.md#experiment-embedding-task-prefixes-no-significant-gain-not-shipped) | No significant gain, tested twice. A swapped-prefix control showed the eval can detect a prefix mistake | No |
 | [Hybrid full-text + vector (RRF)](docs/experiments.md#experiment-hybrid-full-text--vector-search-no-significant-gain-not-shipped) | Best variant +6 −1 on Recall@5, p = 0.125. The textbook OR query was significantly worse | No |
@@ -98,7 +101,7 @@ The first start downloads the Ollama image and two models (gemma3 3.4 GB, nomic-
 To index with more processes, run the API with `INDEX_WORKERS=0` and the same image with `-worker` as extra replicas ([how](docs/reference.md#scaling-indexing)).
 
 - If a local Postgres already uses port 5432, set `POSTGRES_PORT` in `.env`.
-- The page shows no upload buttons in Docker: uploads need `UPLOAD_API_KEY` and `curl` ([reference](docs/reference.md)).
+- In Docker the chat needs no key: `PUBLIC_READ` is on, and the port is published on 127.0.0.1 only. Uploads and the admin API need a key, so the page shows no upload buttons. Create one with `docker compose exec app /app/rag admin create-key -name me -scope admin`; it prints the key once ([access rules](docs/reference.md#api-keys)).
 - `docker compose down` stops everything and keeps the data. `docker compose down -v` also deletes the database and the models.
 
 ### With Go and a local Ollama
@@ -145,7 +148,8 @@ All flags are in [docs/eval.md](docs/eval.md#running-it). Configuration, the HTT
 
 - **The eval scores retrieval, not answers.** There is no answer-level eval yet, and declaration chunks are small (median 297 bytes), so each excerpt gives the model less context.
 - **The client owns the conversation history.** The server rejects client-sent `system` messages, but a client can still forge `assistant` turns. Server-side sessions would close this.
-- **Uploaded documents are retrieved into the prompt**, so anyone allowed to upload can attempt indirect prompt injection. Uploads need `UPLOAD_API_KEY` or a loopback bind, and they are stored under their own `upload/` source, so they can't replace a corpus document. The regex filter in `web/injection.go` is a tripwire, not a security boundary.
+- **Uploaded documents are retrieved into the prompt**, so anyone allowed to upload can attempt indirect prompt injection. Uploads need a write key or a loopback bind, and they are stored under their own `upload/` source, so they can't replace a corpus document. The regex filter in `web/injection.go` is a tripwire, not a security boundary.
+- **Pushed package docs are untrusted input.** A dependency's doc comments can hold instructions aimed at AI tools. Search returns them as data, with the module, version and package they come from; it does not filter them, and an AI tool that reads the results must not follow them as orders.
 - **Abstention is measured on only 30 questions**, and the CI gate allows two questions of noise there. A gate on the separation AUC would be sharper ([details](docs/eval.md#the-ci-gate)).
 - Only `go doc` text is split on declarations; other documents use byte windows, and the overlap start isn't snapped to a word boundary. Conversation history is in memory only.
 

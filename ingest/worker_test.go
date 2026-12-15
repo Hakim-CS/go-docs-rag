@@ -423,3 +423,79 @@ func TestWorkerCountsJobResults(t *testing.T) {
 		t.Fatalf("index_chunks_embedded_total = %v, want 2 (a.txt and the superseded b.txt)", got)
 	}
 }
+
+func TestIndexNextCompletesTheJob(t *testing.T) {
+	q := newFakeQueue(&jobs.Job{ID: 7, Name: "a.txt", Text: "hello world"})
+	n, err := IndexNext(context.Background(), q, quickEmbed)
+	if err != nil || n != 1 {
+		t.Fatalf("IndexNext = %d, %v; want 1 chunk", n, err)
+	}
+	if docs := q.completed[7]; len(docs) != 1 || docs[0].ID != "a.txt#0" || docs[0].Content != "hello world" {
+		t.Fatalf("completed with %+v, want the chunk of a.txt", docs)
+	}
+}
+
+// Its caller needs a whole index, so anything short of a written source
+// is an error: nothing is skipped or left for a retry.
+func TestIndexNextReportsWhatItDidNotWrite(t *testing.T) {
+	job := func() *jobs.Job { return &jobs.Job{ID: 7, Name: "a.txt", Text: "hello world"} }
+	down := embedFunc(func(context.Context, []string) ([][]float32, error) { return nil, errors.New("embedder down") })
+
+	superseded := newFakeQueue(job())
+	superseded.written = false
+	claimFails := newFakeQueue(job())
+	claimFails.claimErrs = []error{errors.New("database down")}
+	embedFails := newFakeQueue(job())
+
+	for name, c := range map[string]struct {
+		q     *fakeQueue
+		embed embedFunc
+	}{
+		"nothing queued":            {newFakeQueue(), quickEmbed},
+		"claim fails":               {claimFails, quickEmbed},
+		"embedder fails":            {embedFails, down},
+		"newer text queued already": {superseded, quickEmbed},
+	} {
+		if n, err := IndexNext(context.Background(), c.q, c.embed); err == nil {
+			t.Errorf("%s: IndexNext = %d, nil; want an error", name, n)
+		}
+	}
+	if len(embedFails.completed) != 0 {
+		t.Errorf("completed %v after a failed embedding, want nothing written", embedFails.completed)
+	}
+}
+
+// Both ways to run a job record the package on its chunks; a file's
+// chunks have none of the three keys.
+func TestWorkerAddsPackageMetadata(t *testing.T) {
+	pkg := jobs.Package{Module: "example.com/m", Version: "v1.2.3", Path: "example.com/m/sub"}
+	pkgJob := func(id int64) *jobs.Job {
+		j := testJob(id, pkg.Name(), "package sub")
+		j.Pkg = pkg
+		return j
+	}
+	worked := newFakeQueue(pkgJob(1), testJob(2, "a.txt", "hello"))
+	start(t, newTestWorker(worked, quickEmbed, nil))
+	waitFor(t, "both jobs", func() bool { c, _ := worked.outcome(); return c == 2 })
+	direct := newFakeQueue(pkgJob(1))
+	if _, err := IndexNext(context.Background(), direct, quickEmbed); err != nil {
+		t.Fatal(err)
+	}
+
+	worked.mu.Lock()
+	defer worked.mu.Unlock()
+	for how, docs := range map[string][]vector.Document{"Worker": worked.completed[1], "IndexNext": direct.completed[1]} {
+		if len(docs) != 1 {
+			t.Fatalf("%s: %d chunks, want 1", how, len(docs))
+		}
+		m := docs[0].Metadata
+		if m["module"] != pkg.Module || m["version"] != pkg.Version || m["package"] != pkg.Path || m["source"] != pkg.Name() {
+			t.Errorf("%s: metadata = %v, want the package's fields", how, m)
+		}
+	}
+	for _, key := range []string{"module", "version", "package"} {
+		if v, ok := worked.completed[2][0].Metadata[key]; ok {
+			t.Errorf("a file's chunk has %s = %q, want no such key", key, v)
+		}
+	}
+}

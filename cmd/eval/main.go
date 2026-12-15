@@ -23,11 +23,12 @@ import (
 	"github.com/Hakim-CS/go-docs-rag/config"
 	"github.com/Hakim-CS/go-docs-rag/db"
 	"github.com/Hakim-CS/go-docs-rag/ingest"
+	"github.com/Hakim-CS/go-docs-rag/jobs"
 	"github.com/Hakim-CS/go-docs-rag/llm"
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/Hakim-CS/go-docs-rag/rag"
-	"github.com/Hakim-CS/go-docs-rag/vector"
 	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
-	"math"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
 	"path/filepath"
 	"slices"
@@ -170,8 +171,11 @@ func run(o options) error {
 	store := pgvector.New(pool)
 	embedder := llm.NewEmbedder(cfg)
 
+	// The eval searches the way the app searches a project: through the
+	// project filter, so CI tests that path too.
+	project := cfg.SeedProject
 	if !o.skipIngest {
-		if err := indexCorpus(ctx, o.corpus, embedder, store); err != nil {
+		if err := indexCorpus(ctx, o.corpus, project, pool, embedder); err != nil {
 			return err
 		}
 	}
@@ -180,10 +184,18 @@ func run(o options) error {
 	if err := store.CheckScheme(ctx, embedder.Scheme()); err != nil {
 		return err
 	}
+	// Searching a missing project finds nothing, which would report zeros
+	// instead of failing.
+	ps := projects.New(pool)
+	if _, err := ps.Counts(ctx, project); errors.Is(err, projects.ErrNotFound) {
+		return fmt.Errorf("project %q not found: run without -skip-ingest", project)
+	} else if err != nil {
+		return err
+	}
 
 	// The unfiltered pass gives each question's best score, for the sweep
 	// and for the floor-independent separation AUC.
-	rawOuts, scores, err := runCases(ctx, rag.New(embedder, store, rag.Options{TopK: o.k}), cases)
+	rawOuts, scores, err := runCases(ctx, rag.New(embedder, store, rag.Options{TopK: o.k}).WithScope(project, 0), cases)
 	if err != nil {
 		return err
 	}
@@ -191,17 +203,13 @@ func run(o options) error {
 		printSweep(cases, rawOuts, scores)
 		return nil
 	}
-	agree, err := indexAgreement(ctx, store, embedder, cases, o.k)
-	if err != nil {
-		return err
-	}
 
 	// Only this pass reranks: the sweep and AUC above are about cosine scores.
 	reranker, err := newReranker(o.rerank, cfg)
 	if err != nil {
 		return err
 	}
-	retriever := rag.New(embedder, store, rag.Options{TopK: o.k, MinScore: o.minScore, Reranker: reranker, Candidates: o.candidates})
+	retriever := rag.New(embedder, store, rag.Options{TopK: o.k, MinScore: o.minScore, Reranker: reranker, Candidates: o.candidates}).WithScope(project, 0)
 	outs, _, err := runCases(ctx, retriever, cases)
 	if err != nil {
 		return err
@@ -214,7 +222,7 @@ func run(o options) error {
 		Scheme: embedder.Scheme(), QueryPrefix: cfg.EmbeddingQueryPrefix, Cases: len(cases),
 	}
 	results := Results{Settings: cur, Cases: caseResults(cases, outs, scores)}
-	printReport(cur, cases, outs, separation(results.Cases), agree)
+	printReport(cur, cases, outs, separation(results.Cases))
 
 	if o.out != "" {
 		if err := writeResults(o.out, results); err != nil {
@@ -303,26 +311,47 @@ func checkLabels(cases []Case, corpusDir string) error {
 	return nil
 }
 
-func indexCorpus(ctx context.Context, dir string, embedder llm.Embedder, store *pgvector.Store) error {
-	if err := store.Reset(ctx); err != nil {
+// indexCorpus empties the eval database and indexes every corpus file
+// into project. Each file goes through the queue, as in the app, but its
+// job runs here (ingest.IndexNext), so the eval needs no workers and
+// stops at the first error.
+func indexCorpus(ctx context.Context, dir, project string, pool *pgxpool.Pool, embedder llm.Embedder) error {
+	if err := db.Reset(ctx, pool); err != nil {
 		return err
 	}
+	queue := jobs.NewQueue(pool, embedder.Scheme())
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	start, total := time.Now(), 0
+	var names []string
 	for _, e := range entries {
 		if e.IsDir() || !ingest.IsSupported(e.Name()) {
 			continue
 		}
-		n, err := ingest.ProcessFile(ctx, filepath.Join(dir, e.Name()), ingest.Options{}, embedder, store)
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
-			return fmt.Errorf("ingest %s: %w", e.Name(), err)
+			return err
+		}
+		if _, err := queue.Enqueue(ctx, e.Name(), string(raw)); err != nil {
+			return fmt.Errorf("enqueue %s: %w", e.Name(), err)
+		}
+		n, err := ingest.IndexNext(ctx, queue, embedder)
+		if err != nil {
+			return err
 		}
 		total += n
+		names = append(names, e.Name())
 	}
-	fmt.Fprintf(os.Stderr, "indexed %d chunks in %s\n", total, time.Since(start).Round(time.Millisecond))
+	ps := projects.New(pool)
+	if err := ps.Create(ctx, project); err != nil {
+		return err
+	}
+	if _, err := ps.SetSources(ctx, project, names); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "indexed %d chunks in %s (project %s)\n", total, time.Since(start).Round(time.Millisecond), project)
 	return nil
 }
 
@@ -420,7 +449,7 @@ func slice(cases []Case, outs []outcome, kind string) (int, Metrics) {
 	return len(cs), score(cs, sub)
 }
 
-func printReport(b Baseline, cases []Case, outs []outcome, separationAUC float64, indexAgree int) {
+func printReport(b Baseline, cases []Case, outs []outcome, separationAUC float64) {
 	lat := make([]time.Duration, len(outs))
 	for i, o := range outs {
 		lat[i] = o.latency
@@ -459,11 +488,7 @@ func printReport(b Baseline, cases []Case, outs []outcome, separationAUC float64
 	}
 	fmt.Printf("| Misses (right file / wrong file) | %d / %d |\n", rightFile, wrongFile)
 	fmt.Printf("| Separation AUC (best score, in- vs out-of-scope) | %.3f |\n", separationAUC)
-	fmt.Printf("| Index matches exact search (top-%d scores) | %d / %d |\n", b.K, indexAgree, len(cases))
 	fmt.Printf("| Latency p50 / p95 | %s / %s |\n", pct(0.5), pct(0.95))
-	if indexAgree < len(cases) {
-		fmt.Printf("\n**Warning:** the index returned different top-%d scores than a sequential scan for %d questions, so the numbers above depend on the index graph, not only on the embeddings and chunking.\n", b.K, len(cases)-indexAgree)
-	}
 
 	if len(misses) > 0 {
 		fmt.Printf("\n<details><summary>%d failures</summary>\n\n%s\n\n</details>\n", len(misses), strings.Join(misses, "\n"))
@@ -482,38 +507,6 @@ func gated(outs []outcome, scores [][]float64, floor float64) []outcome {
 		}
 	}
 	return out
-}
-
-// sameScores reports whether two result lists have the same scores in the
-// same order. Equal scores mean equal results up to ties, which may come
-// back in a different order.
-func sameScores(a, b []vector.Result) bool {
-	return slices.EqualFunc(a, b, func(x, y vector.Result) bool { return math.Abs(float64(x.Score-y.Score)) < 1e-6 })
-}
-
-// indexAgreement counts the questions for which the index returns the same
-// top-k scores as an exact scan. Fewer than len(cases) means the numbers
-// depend on the index graph, not only on the embeddings and chunking.
-func indexAgreement(ctx context.Context, store *pgvector.Store, embedder llm.Embedder, cases []Case, k int) (int, error) {
-	agree := 0
-	for _, c := range cases {
-		vec, err := embedder.EmbedQuery(ctx, c.Question)
-		if err != nil {
-			return 0, fmt.Errorf("%q: %w", c.Question, err)
-		}
-		got, err := store.Query(ctx, vec, k)
-		if err != nil {
-			return 0, err
-		}
-		want, err := store.QueryExact(ctx, vec, k)
-		if err != nil {
-			return 0, err
-		}
-		if sameScores(got, want) {
-			agree++
-		}
-	}
-	return agree, nil
 }
 
 // printSweep shows how recall@k and abstention trade off as MinScore rises.

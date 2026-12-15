@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"github.com/Hakim-CS/go-docs-rag/db"
+	"github.com/Hakim-CS/go-docs-rag/db/dbtest"
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/Hakim-CS/go-docs-rag/rag"
 	"github.com/Hakim-CS/go-docs-rag/vector"
+	"github.com/Hakim-CS/go-docs-rag/vector/pgvector"
 	"math"
 	"os"
 	"path/filepath"
@@ -135,28 +139,6 @@ func TestJudgeMarksRightFileWrongPassage(t *testing.T) {
 	}
 }
 
-// The index agrees with an exact scan when both return the same scores in
-// the same order. Ties may come back in a different order, so ids are not
-// compared.
-func TestSameScores(t *testing.T) {
-	r := func(scores ...float32) []vector.Result {
-		out := make([]vector.Result, len(scores))
-		for i, s := range scores {
-			out[i] = vector.Result{Score: s}
-		}
-		return out
-	}
-	if !sameScores(r(0.9, 0.8), r(0.9, 0.8000001)) {
-		t.Error("scores within 1e-6 should agree")
-	}
-	if sameScores(r(0.9, 0.8), r(0.9, 0.7)) {
-		t.Error("a different second score should disagree")
-	}
-	if sameScores(r(0.9, 0.8), r(0.9)) {
-		t.Error("a missing hit should disagree")
-	}
-}
-
 // stubEmbedder tags each query with its position in questions, and
 // stubStore answers with that question's canned hits.
 type stubEmbedder struct{ questions []string }
@@ -172,7 +154,7 @@ func (stubEmbedder) Scheme() string { return "stub" }
 type stubStore struct{ hits [][]vector.Result }
 
 func (stubStore) ReplaceSource(context.Context, string, []vector.Document) error { return nil }
-func (s stubStore) Query(_ context.Context, vec []float32, _ int) ([]vector.Result, error) {
+func (s stubStore) Query(_ context.Context, vec []float32, _ int, _ string) ([]vector.Result, error) {
 	return s.hits[int(vec[0])], nil
 }
 func (stubStore) Ping(context.Context) error { return nil }
@@ -216,5 +198,54 @@ func TestGatedMatchesRetrieverAtEveryFloor(t *testing.T) {
 					floor, cases[i].Question, got[i].rank, got[i].hits, want.rank, want.hits)
 			}
 		}
+	}
+}
+
+// flatEmbedder gives every text the same vector.
+type flatEmbedder struct{}
+
+func (flatEmbedder) EmbedDocuments(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{1, 0, 0}
+	}
+	return out, nil
+}
+func (flatEmbedder) EmbedQuery(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0}, nil
+}
+func (flatEmbedder) Scheme() string { return "flat|" }
+
+// The eval leaves the database as the app's workers would: every source
+// indexed, its chunks findable through the project, and no job waiting.
+func TestIndexCorpusLeavesEverySourceIndexed(t *testing.T) {
+	ctx := context.Background()
+	pool, err := db.Open(ctx, dbtest.Fresh(t), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	dir := t.TempDir()
+	for name, text := range map[string]string{"a.txt": "alpha text", "b.txt": "beta text"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := pgvector.New(pool)
+
+	if err := indexCorpus(ctx, dir, "std", pool, flatEmbedder{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if c, err := projects.New(pool).Counts(ctx, "std"); err != nil || c != (projects.Counts{Sources: 2}) {
+		t.Errorf("Counts = %+v, %v; want 2 sources, 0 not indexed", c, err)
+	}
+	var waiting int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM index_jobs WHERE status <> 'done'`).Scan(&waiting); err != nil || waiting != 0 {
+		t.Errorf("%d jobs not done (%v), want 0", waiting, err)
+	}
+	hits, err := store.Query(ctx, []float32{1, 0, 0}, 5, "std")
+	if err != nil || len(hits) != 2 {
+		t.Errorf("Query = %+v, %v; want one chunk per file", hits, err)
 	}
 }

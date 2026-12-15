@@ -51,20 +51,76 @@ jobs:
           version: v2.15.0
 
   # The image builds (the .dockerignore allowlist breaks the build when a new
-  # top-level package is missing from it), serves, and stops cleanly.
+  # top-level package is missing from it), serves, and stops cleanly. In
+  # between, a team's first day: create a key and a project, push a module's
+  # dependency docs with `rag push`, and find them by search.
   docker:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: rag
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      ollama:
+        image: ollama/ollama:0.40.3
+        ports: ["11434:11434"]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Build image
         run: docker build -t go-docs-rag:ci .
-      - name: Smoke test
+      - name: Pull embedding model
+        run: curl -sf http://localhost:11434/api/pull -d '{"model":"nomic-embed-text","stream":false}'
+      # The image listens on 0.0.0.0, so every API route needs a key.
+      - name: Start the server
         run: |
-          docker run -d --name app -p 127.0.0.1:8080:8080 go-docs-rag:ci
-          for i in $(seq 30); do curl -sf http://127.0.0.1:8080/healthz >/dev/null && break; sleep 1; done
-          curl -sf -o /dev/null http://127.0.0.1:8080/chat
+          docker run -d --name app --network host \
+            -e DATABASE_URL='postgres://rag:rag@localhost:5432/rag?sslmode=disable' \
+            -e OPENAI_BASE_URL=http://localhost:11434/v1 \
+            -e OPENAI_MODEL=none \
+            go-docs-rag:ci
+          curl -sSf --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null http://127.0.0.1:8080/readyz
+          curl -sSf -o /dev/null http://127.0.0.1:8080/healthz
+          curl -sSf -o /dev/null http://127.0.0.1:8080/chat
+          code=$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/v1/search?q=x')
+          echo "search without a key: $code"
+          test "$code" = 401
+      - name: Create a key and a project
+        run: |
+          key=$(docker exec app /app/rag admin create-key -name ci -scope admin)
+          echo "::add-mask::$key"
+          echo "GODOCS_KEY=$key" >> "$GITHUB_ENV"
+          curl -sSf -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+            -d '{"name":"smoke"}' http://127.0.0.1:8080/v1/projects
+      - name: Push a module's dependency docs
+        run: go run ./cmd/rag push -url http://127.0.0.1:8080 -project smoke -dir push/testdata/app
+      # Every 5 s, for 2 minutes: one key gets 30 requests a minute.
+      - name: Search the pushed docs
+        run: |
+          url='http://127.0.0.1:8080/v1/search?project=smoke&k=1&q=func+Numbers'
+          for i in $(seq 24); do
+            body=$(curl -sSf -H "Authorization: Bearer $GODOCS_KEY" "$url")
+            grep -q '"not_indexed":0' <<<"$body" && break
+            sleep 5
+          done
+          echo "$body"
+          grep '"not_indexed":0' <<<"$body" | grep '"source":"example.com/lib@replaced-' | grep -q 'func Numbers'
+      - name: Stop the server
+        run: |
           docker stop app
           test "$(docker inspect -f '{{.State.ExitCode}}' app)" = 0
+      - name: Server log
+        if: failure()
+        run: docker logs app
 
   # Retrieval-quality gate: indexes corpus/ and fails if any metric drops
   # more than the tolerance below eval/baseline.json. Only embeddings are

@@ -11,7 +11,10 @@
 !db
 !ingest
 !jobs
+!keys
 !llm
+!projects
+!push
 !rag
 !vector
 !web

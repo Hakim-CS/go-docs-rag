@@ -5,6 +5,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Hakim-CS/go-docs-rag/projects"
 	"github.com/joho/godotenv"
 )
 
@@ -62,15 +64,18 @@ type Config struct {
 	// SeedDir, when set, is indexed at startup without moving its files;
 	// unchanged files are skipped (see ingest.Seed). Empty disables it.
 	SeedDir string
+	// SeedProject is the project the seed fills (its set becomes exactly
+	// the seeded files) and the one the eval searches.
+	SeedProject string
 
-	// UploadAPIKey, when set, is required as "Authorization: Bearer <key>"
-	// on the upload and caption routes. When empty those routes only work
-	// if HTTPAddr is a loopback address.
-	UploadAPIKey string
+	// PublicRead opens the read routes (chat, search, source status) to
+	// requests without a key on a non-loopback bind. Write and admin
+	// routes always need a key there.
+	PublicRead bool
 	// ChatTimeout bounds one chat request: retrieval plus the whole stream.
 	ChatTimeout time.Duration
-	// RateLimitPerMin is the request budget per client IP per minute,
-	// shared by the chat and upload routes.
+	// RateLimitPerMin is the request budget per minute over every API
+	// route together, counted per key, or per client IP without one.
 	RateLimitPerMin int
 
 	// Mode is ModeREPL (terminal chat in the foreground), ModeServe (web
@@ -115,6 +120,9 @@ func (c Config) SlogLevel() slog.Level {
 	return logLevels[strings.ToLower(c.LogLevel)]
 }
 
+// DefaultSeedProject holds the standard library docs in corpus/.
+const DefaultSeedProject = "std"
+
 // DefaultMinScore was chosen from the eval run recorded in
 // eval/baseline.json (nomic-embed-text over corpus/).
 const DefaultMinScore = 0.55
@@ -154,6 +162,9 @@ func (c Config) Validate() error {
 	}
 	if _, ok := logLevels[strings.ToLower(c.LogLevel)]; !ok {
 		return errors.New("LOG_LEVEL must be debug, info, warn or error")
+	}
+	if err := projects.ValidName(c.SeedProject); err != nil {
+		return fmt.Errorf("SEED_PROJECT: %w", err)
 	}
 	return c.validateMetricsAddr()
 }
@@ -195,10 +206,11 @@ func Load() Config {
 		IngestDir:               envOr("INGEST_DIR", "./documents"),
 		ProcessedDir:            envOr("PROCESSED_DIR", "./documents/processed"),
 		SeedDir:                 os.Getenv("SEED_DIR"),
+		SeedProject:             envOr("SEED_PROJECT", DefaultSeedProject),
 		HTTPAddr:                envOr("HTTP_ADDR", "127.0.0.1:8080"),
 		ImageDir:                envOr("IMAGES_DIR", "./documents/images"),
 		VisionModel:             os.Getenv("VISION_MODEL"),
-		UploadAPIKey:            os.Getenv("UPLOAD_API_KEY"),
+		PublicRead:              isTrue(os.Getenv("PUBLIC_READ")),
 		ChatTimeout:             durationOr(os.Getenv("CHAT_TIMEOUT"), 120*time.Second),
 		RateLimitPerMin:         atoiOr(os.Getenv("RATE_LIMIT_PER_MIN"), 30),
 		Mode:                    envOr("RAG_MODE", ModeREPL),
@@ -217,6 +229,12 @@ func Load() Config {
 		}
 	}
 	return cfg
+}
+
+// isTrue accepts true (any case) or 1. Anything else, a typo included, is
+// false, so a mistyped PUBLIC_READ keeps the read routes closed.
+func isTrue(s string) bool {
+	return strings.EqualFold(s, "true") || s == "1"
 }
 
 func envOr(key, fallback string) string {

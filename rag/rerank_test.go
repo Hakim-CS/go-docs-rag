@@ -14,9 +14,9 @@ type askedStore struct {
 	asked *int
 }
 
-func (s askedStore) Query(ctx context.Context, v []float32, k int) ([]vector.Result, error) {
+func (s askedStore) Query(ctx context.Context, v []float32, k int, project string) ([]vector.Result, error) {
 	*s.asked = k
-	return s.stubStore.Query(ctx, v, k)
+	return s.stubStore.Query(ctx, v, k, project)
 }
 
 func scoreByID(scores map[string]float64, calls *int) *Reranker {

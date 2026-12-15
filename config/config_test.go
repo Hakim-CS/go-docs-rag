@@ -8,7 +8,7 @@ import (
 
 func TestLoadAppliesSafeDefaults(t *testing.T) {
 	for _, k := range []string{"OPENAI_BASE_URL", "OPENAI_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM",
-		"UPLOAD_API_KEY", "CHAT_TIMEOUT", "RATE_LIMIT_PER_MIN", "LOG_LEVEL"} {
+		"PUBLIC_READ", "CHAT_TIMEOUT", "RATE_LIMIT_PER_MIN", "LOG_LEVEL"} {
 		t.Setenv(k, "")
 	}
 	c := Load()
@@ -18,8 +18,8 @@ func TestLoadAppliesSafeDefaults(t *testing.T) {
 	if c.EmbeddingDim != 768 {
 		t.Fatalf("EmbeddingDim = %d", c.EmbeddingDim)
 	}
-	if c.UploadAPIKey != "" || c.ChatTimeout != 120*time.Second || c.RateLimitPerMin != 30 {
-		t.Fatalf("UploadAPIKey = %q, ChatTimeout = %v, RateLimitPerMin = %d", c.UploadAPIKey, c.ChatTimeout, c.RateLimitPerMin)
+	if c.PublicRead || c.ChatTimeout != 120*time.Second || c.RateLimitPerMin != 30 {
+		t.Fatalf("PublicRead = %v, ChatTimeout = %v, RateLimitPerMin = %d", c.PublicRead, c.ChatTimeout, c.RateLimitPerMin)
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("default config invalid: %v", err)
@@ -27,17 +27,27 @@ func TestLoadAppliesSafeDefaults(t *testing.T) {
 }
 
 func TestLoadReadsServerLimits(t *testing.T) {
-	t.Setenv("UPLOAD_API_KEY", "s3cret")
 	t.Setenv("CHAT_TIMEOUT", "45s")
 	t.Setenv("RATE_LIMIT_PER_MIN", "5")
 	c := Load()
-	if c.UploadAPIKey != "s3cret" || c.ChatTimeout != 45*time.Second || c.RateLimitPerMin != 5 {
-		t.Fatalf("UploadAPIKey = %q, ChatTimeout = %v, RateLimitPerMin = %d", c.UploadAPIKey, c.ChatTimeout, c.RateLimitPerMin)
+	if c.ChatTimeout != 45*time.Second || c.RateLimitPerMin != 5 {
+		t.Fatalf("ChatTimeout = %v, RateLimitPerMin = %d", c.ChatTimeout, c.RateLimitPerMin)
+	}
+}
+
+// Only true or 1 opens the read routes; anything else, a typo included,
+// keeps them closed.
+func TestLoadReadsPublicRead(t *testing.T) {
+	for v, want := range map[string]bool{"true": true, "1": true, "TRUE": true, "": false, "false": false, "0": false, "yes": false, "ture": false} {
+		t.Setenv("PUBLIC_READ", v)
+		if got := Load().PublicRead; got != want {
+			t.Errorf("PUBLIC_READ=%q: PublicRead = %v, want %v", v, got, want)
+		}
 	}
 }
 
 func TestValidateRejectsNonPositiveLimits(t *testing.T) {
-	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL,
 		LogLevel: "info"}
 	if err := base.Validate(); err != nil {
@@ -54,7 +64,7 @@ func TestValidateRejectsNonPositiveLimits(t *testing.T) {
 }
 
 func TestValidateRejectsSameDirectories(t *testing.T) {
-	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", HTTPAddr: ":8080", IngestDir: "docs", ProcessedDir: "docs", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL, LogLevel: "info"}
+	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std", HTTPAddr: ":8080", IngestDir: "docs", ProcessedDir: "docs", ChatTimeout: time.Minute, RateLimitPerMin: 30, Mode: ModeREPL, LogLevel: "info"}
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected same-directory validation error")
 	}
@@ -74,7 +84,7 @@ func TestLoadReadsMode(t *testing.T) {
 // A typo must not silently start the REPL: in a container stdin is empty,
 // so the REPL would exit at once and take the server with it.
 func TestValidateRejectsUnknownMode(t *testing.T) {
-	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
 		Mode: "server", LogLevel: "info"}
 	if err := c.Validate(); err == nil {
@@ -96,7 +106,7 @@ func TestLoadReadsSeedDir(t *testing.T) {
 // The watcher moves files out of INGEST_DIR, so seeding the same folder
 // would race it for every file.
 func TestValidateRejectsSeedDirEqualToIngestDir(t *testing.T) {
-	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: ":8080", IngestDir: "./docs", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
 		Mode: ModeREPL, SeedDir: "docs/", LogLevel: "info"}
 	if err := c.Validate(); err == nil {
@@ -118,7 +128,7 @@ func TestLoadReadsLogLevel(t *testing.T) {
 // A typo must not silently log at another level: "verbose" would hide
 // nothing and "warning" would quietly drop every info line.
 func TestValidateRejectsUnknownLogLevel(t *testing.T) {
-	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
 		Mode: ModeREPL}
 	for _, level := range []string{"debug", "info", "warn", "error", "Warn"} {
@@ -152,7 +162,7 @@ func TestLoadReadsMetricsAddr(t *testing.T) {
 // 0.0.0.0:8080 and 127.0.0.1:8080 collide too, so the check compares
 // ports, not whole addresses.
 func TestValidateRejectsMetricsAddrEqualToHTTPAddr(t *testing.T) {
-	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	base := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: "127.0.0.1:8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
 		Mode: ModeREPL, LogLevel: "info"}
 	for _, addr := range []string{"", "127.0.0.1:9090", "0.0.0.0:9090", ":9090"} {
@@ -187,7 +197,7 @@ func TestLoadReadsIndexWorkers(t *testing.T) {
 }
 
 func TestValidateRejectsNegativeIndexWorkers(t *testing.T) {
-	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	c := Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
 		Mode: ModeREPL, LogLevel: "info", IndexWorkers: -1}
 	if err := c.Validate(); err == nil {
@@ -210,7 +220,7 @@ func TestLoadReadsWorkerMode(t *testing.T) {
 
 // workerConfig is a valid worker-mode config.
 func workerConfig() Config {
-	return Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed",
+	return Config{BaseURL: "http://localhost", Model: "model", EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
 		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
 		LogLevel: "info", Mode: ModeWorker, DatabaseURL: "postgres://rag@db/rag", IndexWorkers: 1}
 }
@@ -234,5 +244,28 @@ func TestValidateRejectsWorkerModeWithoutWorkers(t *testing.T) {
 	}
 	if err := workerConfig().Validate(); err != nil {
 		t.Fatalf("valid worker config rejected: %v", err)
+	}
+}
+
+func TestLoadReadsSeedProject(t *testing.T) {
+	t.Setenv("SEED_PROJECT", "")
+	if c := Load(); c.SeedProject != DefaultSeedProject || DefaultSeedProject != "std" {
+		t.Fatalf("default SeedProject = %q (DefaultSeedProject %q), want std", c.SeedProject, DefaultSeedProject)
+	}
+	t.Setenv("SEED_PROJECT", "team-api")
+	if c := Load(); c.SeedProject != "team-api" {
+		t.Fatalf("SeedProject = %q, want team-api", c.SeedProject)
+	}
+}
+
+// The seed project's name goes into URLs and the eval's scope, so a bad
+// name stops the start instead of failing at the first seed.
+func TestValidateRejectsBadSeedProject(t *testing.T) {
+	for _, name := range []string{"", "a/b", "-x", "std project"} {
+		c := workerConfig()
+		c.SeedProject = name
+		if err := c.Validate(); err == nil {
+			t.Errorf("SEED_PROJECT %q accepted", name)
+		}
 	}
 }

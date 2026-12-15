@@ -11,8 +11,8 @@ type Document struct {
 	ID      string
 	Content string
 	// Metadata is round-tripped verbatim. Keys used today: source,
-	// chunk_index, chunks, ingested_at, embed_scheme, content_sha256, and
-	// for images type/image_path.
+	// chunk_index, chunks, ingested_at, embed_scheme, content_sha256, for
+	// images type/image_path, and for pushed packages module/version/package.
 	Metadata  map[string]string
 	Embedding []float32
 }
@@ -31,8 +31,10 @@ type Store interface {
 	// the source.
 	ReplaceSource(ctx context.Context, source string, docs []Document) error
 
-	// Query returns the topK documents nearest to embedding.
-	Query(ctx context.Context, embedding []float32, topK int) ([]Result, error)
+	// Query returns the topK documents nearest to embedding. With a
+	// project, only chunks of the project's sources are searched, and an
+	// unknown project finds nothing; "" searches every chunk.
+	Query(ctx context.Context, embedding []float32, topK int, project string) ([]Result, error)
 
 	// Ping checks that the backend is reachable now (used by /readyz).
 	Ping(ctx context.Context) error
