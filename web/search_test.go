@@ -106,7 +106,7 @@ func searchServer(t *testing.T, store vector.Store, opts Options) (http.Handler,
 
 func search(h http.Handler, params url.Values) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/search?"+params.Encode(), nil))
+	h.ServeHTTP(w, newRequest(http.MethodGet, "/v1/search?"+params.Encode(), nil))
 	return w
 }
 
@@ -304,7 +304,7 @@ func TestSearchStopsAtChatTimeout(t *testing.T) {
 	h, _ := searchServer(t, &chunkStore{block: true}, Options{ChatTimeout: 50 * time.Millisecond})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/search?q=lock", nil)
+	r := newRequest(http.MethodGet, "/v1/search?q=lock", nil).WithContext(ctx)
 	w := httptest.NewRecorder()
 	start := time.Now()
 	h.ServeHTTP(w, r)

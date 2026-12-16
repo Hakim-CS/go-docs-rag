@@ -183,9 +183,9 @@ func (s *Server) Routes() http.Handler {
 	r.Get("/chat", s.handleChatPage)
 
 	// Every other route has a scope (see require). authenticate runs
-	// first, so the limiter can count per key.
+	// before the limiter, so the limiter can count per key.
 	r.Group(func(r chi.Router) {
-		r.Use(s.authenticate)
+		r.Use(s.refuseOtherSites, s.authenticate)
 		read, write, admin := s.require(keys.Read), s.require(keys.Write), s.require(keys.Admin)
 
 		// The API: one request budget over all of it.

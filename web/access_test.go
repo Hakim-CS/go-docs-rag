@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -163,6 +164,14 @@ const (
 	badKey   = "gdr_unknownkey_000000000000000000000000000000000"
 )
 
+// newRequest is httptest.NewRequest addressed to the server: its default
+// Host is example.com, which a loopback bind refuses.
+func newRequest(method, target string, body io.Reader) *http.Request {
+	r := httptest.NewRequest(method, target, body)
+	r.Host = loopbackAddr
+	return r
+}
+
 // accessServer is a server with every store faked and one key per scope.
 func accessServer(t *testing.T, addr string, publicRead bool, opts Options) (*Server, *fakeKeys) {
 	t.Helper()
@@ -204,9 +213,9 @@ type guardedRoute struct {
 
 func guardedRoutes() []guardedRoute {
 	return []guardedRoute{
-		{keys.Read, func(*testing.T) *http.Request { return httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil) }, http.StatusNotFound},
+		{keys.Read, func(*testing.T) *http.Request { return newRequest(http.MethodGet, "/v1/sources/x", nil) }, http.StatusNotFound},
 		// No retriever in accessServer: the handler answers 503.
-		{keys.Read, func(*testing.T) *http.Request { return httptest.NewRequest(http.MethodGet, "/v1/search?q=x", nil) }, http.StatusServiceUnavailable},
+		{keys.Read, func(*testing.T) *http.Request { return newRequest(http.MethodGet, "/v1/search?q=x", nil) }, http.StatusServiceUnavailable},
 		{keys.Write, func(t *testing.T) *http.Request {
 			return multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
 		}, http.StatusAccepted},
@@ -217,7 +226,7 @@ func guardedRoutes() []guardedRoute {
 		{keys.Write, func(*testing.T) *http.Request {
 			return jsonRequest(http.MethodPut, "/v1/projects/team-a/sources", `{"sources":[]}`)
 		}, http.StatusNotFound},
-		{keys.Admin, func(*testing.T) *http.Request { return httptest.NewRequest(http.MethodGet, "/v1/keys", nil) }, http.StatusOK},
+		{keys.Admin, func(*testing.T) *http.Request { return newRequest(http.MethodGet, "/v1/keys", nil) }, http.StatusOK},
 	}
 }
 
@@ -286,15 +295,15 @@ func TestEveryRouteHasItsScope(t *testing.T) {
 		{http.MethodDelete, "/v1/keys/1", keys.Admin},
 		{http.MethodPost, "/v1/projects", keys.Admin},
 	} {
-		if w := call(t, h, httptest.NewRequest(r.method, r.path, nil), ""); w.Code != http.StatusUnauthorized {
+		if w := call(t, h, newRequest(r.method, r.path, nil), ""); w.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s without a key: %d, want 401", r.method, r.path, w.Code)
 		}
 		if key, ok := below[r.need]; ok {
-			if w := call(t, h, httptest.NewRequest(r.method, r.path, nil), key); w.Code != http.StatusForbidden {
+			if w := call(t, h, newRequest(r.method, r.path, nil), key); w.Code != http.StatusForbidden {
 				t.Errorf("%s %s with a key below %s: %d, want 403", r.method, r.path, r.need, w.Code)
 			}
 		}
-		if w := call(t, h, httptest.NewRequest(r.method, r.path, nil), exact[r.need]); w.Code == http.StatusUnauthorized || w.Code == http.StatusForbidden {
+		if w := call(t, h, newRequest(r.method, r.path, nil), exact[r.need]); w.Code == http.StatusUnauthorized || w.Code == http.StatusForbidden {
 			t.Errorf("%s %s with a %s key: %d, want the handler to run", r.method, r.path, r.need, w.Code)
 		}
 	}
@@ -304,7 +313,7 @@ func TestEveryRouteHasItsScope(t *testing.T) {
 // treated as no key, even where no key is needed.
 func TestBadKeyIs401EvenOnLoopback(t *testing.T) {
 	s, _ := accessServer(t, loopbackAddr, false, Options{})
-	w := call(t, s.Routes(), httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil), badKey)
+	w := call(t, s.Routes(), newRequest(http.MethodGet, "/v1/sources/x", nil), badKey)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", w.Code)
 	}
@@ -316,10 +325,10 @@ func TestKeyOutsideAuthorizationHeaderIsIgnored(t *testing.T) {
 	s, _ := accessServer(t, publicAddr, false, Options{})
 	h := s.Routes()
 	for _, r := range []*http.Request{
-		httptest.NewRequest(http.MethodGet, "/v1/sources/x?key="+readKey, nil),
-		httptest.NewRequest(http.MethodGet, "/v1/sources/x?access_token="+readKey, nil),
+		newRequest(http.MethodGet, "/v1/sources/x?key="+readKey, nil),
+		newRequest(http.MethodGet, "/v1/sources/x?access_token="+readKey, nil),
 		func() *http.Request {
-			r := httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil)
+			r := newRequest(http.MethodGet, "/v1/sources/x", nil)
 			r.Header.Set("X-API-Key", readKey)
 			return r
 		}(),
@@ -334,7 +343,7 @@ func TestUnauthorizedAnswerHasWWWAuthenticate(t *testing.T) {
 	s, _ := accessServer(t, publicAddr, false, Options{})
 	h := s.Routes()
 	for _, key := range []string{"", badKey} {
-		w := call(t, h, httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil), key)
+		w := call(t, h, newRequest(http.MethodGet, "/v1/sources/x", nil), key)
 		if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != "Bearer" {
 			t.Errorf("key %q: status %d, WWW-Authenticate %q; want 401 and Bearer", key, w.Code, w.Header().Get("WWW-Authenticate"))
 		}
@@ -346,7 +355,7 @@ func TestUnauthorizedAnswerHasWWWAuthenticate(t *testing.T) {
 func TestKeyCheckFailureIs500(t *testing.T) {
 	s, ks := accessServer(t, publicAddr, false, Options{})
 	ks.authErr = errors.New("connection refused")
-	w := call(t, s.Routes(), httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil), readKey)
+	w := call(t, s.Routes(), newRequest(http.MethodGet, "/v1/sources/x", nil), readKey)
 	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "refused") {
 		t.Fatalf("status %d, body %q; want a generic 500", w.Code, w.Body)
 	}
@@ -381,7 +390,7 @@ func TestRateLimitIsPerKey(t *testing.T) {
 	s := newTestServer(t, "", Options{Store: newMemStore(), Queue: newFakeQueue(), Keys: ks, HTTPAddr: loopbackAddr, RateLimitPerMin: 2})
 	h := s.Routes()
 	send := func(key string) int {
-		r := httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil)
+		r := newRequest(http.MethodGet, "/v1/sources/x", nil)
 		r.RemoteAddr = "192.0.2.1:1234"
 		return call(t, h, r, key).Code
 	}
@@ -405,7 +414,7 @@ func TestHealthAndChatPageNeedNoKey(t *testing.T) {
 	h := s.Routes()
 	for _, path := range []string{"/healthz", "/readyz", "/chat"} {
 		for _, key := range []string{"", badKey} {
-			if w := call(t, h, httptest.NewRequest(http.MethodGet, path, nil), key); w.Code != http.StatusOK {
+			if w := call(t, h, newRequest(http.MethodGet, path, nil), key); w.Code != http.StatusOK {
 				t.Errorf("%s with key %q: status %d, want 200", path, key, w.Code)
 			}
 		}
@@ -423,7 +432,7 @@ func TestWithoutDatabaseKeysAreIgnored(t *testing.T) {
 		{publicAddr, http.StatusUnauthorized},
 	} {
 		s := newTestServer(t, "", Options{HTTPAddr: c.addr})
-		w := call(t, s.Routes(), httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil), badKey)
+		w := call(t, s.Routes(), newRequest(http.MethodGet, "/v1/sources/x", nil), badKey)
 		if w.Code != c.want {
 			t.Errorf("%s: status %d, want %d", c.addr, w.Code, c.want)
 		}
@@ -495,9 +504,78 @@ func TestChatPageSaysKeyNeeded(t *testing.T) {
 		{loopbackAddr, false, false},
 	} {
 		s, _ := accessServer(t, c.addr, c.publicRead, Options{})
-		w := call(t, s.Routes(), httptest.NewRequest(http.MethodGet, "/chat", nil), "")
+		w := call(t, s.Routes(), newRequest(http.MethodGet, "/chat", nil), "")
 		if got := strings.Contains(w.Body.String(), "This server needs an API key"); got != c.notice {
 			t.Errorf("%s public_read=%v: notice shown = %v, want %v", c.addr, c.publicRead, got, c.notice)
 		}
+	}
+}
+
+// On a loopback bind every route is open, and the visitor's browser is on
+// the same machine: a page on any site could post a form to it.
+func TestCrossSiteUploadIsRefused(t *testing.T) {
+	for name, header := range map[string][2]string{
+		"another site":                {"Sec-Fetch-Site", "cross-site"},
+		"another port on this host":   {"Sec-Fetch-Site", "same-site"},
+		"older browser, another site": {"Origin", "https://evil.example"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := newFakeQueue()
+			r := multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
+			r.Header.Set(header[0], header[1])
+			w := call(t, uploadServer(t, q, "").Routes(), r, "")
+			if w.Code != http.StatusForbidden || len(q.texts) != 0 {
+				t.Errorf("status %d, queued %v; want 403 and nothing queued", w.Code, q.texts)
+			}
+		})
+	}
+}
+
+// DNS rebinding: a foreign name that resolves to 127.0.0.1 makes a page
+// same-origin with the server, so only the Host header gives it away.
+func TestForeignHostOnLoopbackIsRefused(t *testing.T) {
+	// status sends a read and a write with the Host and returns both answers.
+	status := func(addr, host, key string) [2]int {
+		s, _ := accessServer(t, addr, false, Options{})
+		h := s.Routes()
+		search := newRequest(http.MethodGet, "/v1/search?q=x", nil)
+		upload := multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
+		upload.Header.Set("Sec-Fetch-Site", "same-origin")
+		search.Host, upload.Host = host, host
+		return [2]int{call(t, h, search, key).Code, call(t, h, upload, key).Code}
+	}
+	refused := [2]int{http.StatusForbidden, http.StatusForbidden}
+	// The handlers ran: no retriever is 503, a queued upload 202.
+	passed := [2]int{http.StatusServiceUnavailable, http.StatusAccepted}
+
+	for _, host := range []string{"evil.example:8080", "evil.example", "127.0.0.1.evil.example:8080", "localhost.evil.example", "192.0.2.1:8080", ""} {
+		if got := status(loopbackAddr, host, ""); got != refused {
+			t.Errorf("loopback bind, Host %q: %v, want %v", host, got, refused)
+		}
+	}
+	for _, host := range []string{"localhost:8080", "localhost", "127.0.0.1:8080", "127.0.0.1", "[::1]:8080", "[::1]"} {
+		if got := status(loopbackAddr, host, ""); got != passed {
+			t.Errorf("loopback bind, Host %q: %v, want %v", host, got, passed)
+		}
+	}
+	// A public bind has names the server doesn't know, and asks for a key.
+	if got := status(publicAddr, "docs.example.com", writeKey); got != passed {
+		t.Errorf("public bind, Host docs.example.com: %v, want %v", got, passed)
+	}
+}
+
+// The chat page's own requests carry the headers the check looks at.
+func TestChatPageCanStillPost(t *testing.T) {
+	for name, header := range map[string][2]string{
+		"current browser": {"Sec-Fetch-Site", "same-origin"},
+		"older browser":   {"Origin", "http://" + loopbackAddr},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
+			r.Header.Set(header[0], header[1])
+			if w := call(t, uploadServer(t, newFakeQueue(), "").Routes(), r, ""); w.Code != http.StatusAccepted {
+				t.Errorf("status %d, want 202 (body %q)", w.Code, w.Body)
+			}
+		})
 	}
 }

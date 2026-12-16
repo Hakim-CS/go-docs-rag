@@ -56,7 +56,7 @@ func TestMetricsLabelRequestsByRoutePattern(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	h := newTestServer(t, "", Options{Metrics: reg, ImagesDir: dir, HTTPAddr: loopbackAddr}).Routes()
 	for _, p := range []string{"/images/a.png", "/images/b.png", "/nope-1", "/nope-2"} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, p, nil))
+		h.ServeHTTP(httptest.NewRecorder(), newRequest(http.MethodGet, p, nil))
 	}
 	want := []string{"GET /images/* 200", "GET unmatched 404"}
 	if got := requestSeries(t, reg); !slices.Equal(got, want) {
@@ -69,7 +69,7 @@ func TestMetricsGroupUnknownMethods(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	h := newTestServer(t, "", Options{Metrics: reg}).Routes()
 	for _, m := range []string{"BREW", "X-SCAN-1"} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(m, "/healthz", nil))
+		h.ServeHTTP(httptest.NewRecorder(), newRequest(m, "/healthz", nil))
 	}
 	got := requestSeries(t, reg)
 	if len(got) != 1 || !strings.HasPrefix(got[0], "other ") {
@@ -81,7 +81,7 @@ func TestMetricsGroupUnknownMethods(t *testing.T) {
 func TestMainRouterHasNoMetricsRoute(t *testing.T) {
 	h := newTestServer(t, "", Options{Metrics: prometheus.NewRegistry()}).Routes()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	h.ServeHTTP(rec, newRequest(http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("GET /metrics on the main router = %d, want 404", rec.Code)
 	}
@@ -117,7 +117,7 @@ func TestRunMetricsServesRegistry(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector())
 	h := newTestServer(t, "", Options{Metrics: reg}).Routes()
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	h.ServeHTTP(httptest.NewRecorder(), newRequest(http.MethodGet, "/healthz", nil))
 
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
