@@ -88,7 +88,7 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		defer func() {
 			v := recover()
 			if v != nil && v != http.ErrAbortHandler {
-				s.logger.ErrorContext(ctx, "panic", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+				s.logPanic(ctx, v)
 				// Ignored once the response has started: the client then
 				// sees a cut-off body.
 				ww.WriteHeader(http.StatusInternalServerError)
@@ -106,6 +106,12 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(ww, r.WithContext(ctx))
 	})
+}
+
+// logPanic logs a recovered panic as one record. Call it from the deferred
+// function that recovered, or the stack isn't the panic's.
+func (s *Server) logPanic(ctx context.Context, v any) {
+	s.logger.ErrorContext(ctx, "panic", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
 }
 
 // logRequest writes the access line. It names the matched route pattern

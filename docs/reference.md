@@ -73,10 +73,10 @@ The app writes JSON to stderr, one record per line (stdout is left to the termin
 
 - `error`: the server or a dependency failed (database, embedding or chat endpoint, a panic).
 - `warn`: a request was refused for a reason worth a look (the injection filter, an unreadable body), or something degraded (a mismatched embedding scheme).
-- `info`: normal work: one access line per request, startup, indexing (one line per index job, with `job_id`, `source`, `attempt`, `chunks`, `duration_ms` and `result`; never the text), and one `search` line per `/v1/search` with `query_len`, `project`, `k`, `hits` and `refused` (never the query: it can name private code).
+- `info`: normal work: one access line per request, startup, indexing (one line per index job, with `job_id`, `source`, `attempt`, `chunks`, `duration_ms` and `result`; never the text), and one `search` line per search (`/v1/search` or MCP) with `query_len`, `project`, `k`, `hits` and `refused` (never the query: it can name private code).
 - `debug`: the access lines of `/healthz` and `/readyz`, which probes call every few seconds, and the text of each search query (`search query`).
 
-Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`, and `key_id` when the request authenticated with a key (its ID; never the key or its prefix). It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest.
+Every request gets an ID: the client's `X-Request-Id` when it is 1 to 64 characters from `A-Z a-z 0-9 . _ : -`, otherwise 32 random hex characters. It is sent back in the `X-Request-Id` response header and added as `request_id` to every record logged for that request, so an error can be found from the ID a client reports. The access line has `method`, `route` (the matched pattern, or `unmatched`), `path`, `status`, `bytes`, `duration_ms` and `remote_addr`, and `key_id` when the request authenticated with a key (its ID; never the key or its prefix). It never has the query string or a header: queries can name private code, and `Authorization` holds a key. A chat stream that fails after it started still logs status 200 (SSE sends the headers first); the `error` record with the same `request_id` tells the rest. The same goes for a failed MCP search: it is an error inside a 200 answer.
 
 ## Metrics
 
@@ -190,7 +190,9 @@ AI coding tools search the docs over the [Model Context Protocol](https://modelc
 - **The answer is text,** best passage first. Each one has a header line, then its text indented by four spaces. Package docs are written by other people, so a line that starts at the margin is always the server's own: no passage can look like another one's header. This doesn't stop a passage from containing instructions; the first line tells the model that it is reference text.
 - **Nothing close enough** is a normal answer that says so, not an error. While some of the project's sources are queued or failed, one line says how many.
 - An unknown project is 404 and an invalid name 400 on every message, so a typo in a client's configuration shows when it connects. No database: 503.
-- Each message counts as one request of `RATE_LIMIT_PER_MIN`. A client sends two or three to connect, then one per search.
+- Each message counts as one request of `RATE_LIMIT_PER_MIN`. A client sends two or three to connect, then one per search. A JSON-RPC batch (an array of messages) is 400, or it would be many searches for the price of one. A message over 64 KB is 413.
+- When a search fails inside the server, the tool error says only `search failed`; the log has the cause. `CHAT_TIMEOUT` limits a search here too.
+- The server offers no stream for notifications (its one tool never changes), so `GET` is 405 and a connected client never delays a shutdown.
 
 ```sh
 curl -H "Authorization: Bearer $READ_KEY" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \

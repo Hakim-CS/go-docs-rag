@@ -497,6 +497,16 @@ func TestPublicBindWithoutKeyStoreWarns(t *testing.T) {
 	}
 }
 
+// The text is all a script's log shows of a wrong key.
+func TestForbiddenNamesTheScope(t *testing.T) {
+	s, _ := accessServer(t, publicAddr, false, Options{})
+	for path, want := range map[string]string{"/v1/projects": "this route needs an admin key\n", "/v1/packages": "this route needs a write key\n"} {
+		if w := call(t, s.Routes(), jsonRequest(http.MethodPost, path, "{}"), readKey); w.Code != http.StatusForbidden || w.Body.String() != want {
+			t.Errorf("%s with a read key: %d %q, want 403 %q", path, w.Code, w.Body, want)
+		}
+	}
+}
+
 func TestChatPageSaysKeyNeeded(t *testing.T) {
 	for _, c := range []struct {
 		addr       string
@@ -511,6 +521,9 @@ func TestChatPageSaysKeyNeeded(t *testing.T) {
 		w := call(t, s.Routes(), newRequest(http.MethodGet, "/chat", nil), "")
 		if got := strings.Contains(w.Body.String(), "This server needs an API key"); got != c.notice {
 			t.Errorf("%s public_read=%v: notice shown = %v, want %v", c.addr, c.publicRead, got, c.notice)
+		}
+		if got := strings.Contains(w.Body.String(), "/mcp/{project}"); got != c.notice {
+			t.Errorf("%s public_read=%v: notice names the MCP route = %v, want %v", c.addr, c.publicRead, got, c.notice)
 		}
 	}
 }

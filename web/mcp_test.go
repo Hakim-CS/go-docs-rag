@@ -263,23 +263,141 @@ func TestMCPHidesInternalErrors(t *testing.T) {
 	}
 }
 
+// newMessage builds a request of the newest revision, whose messages carry
+// their own version and client instead of relying on a handshake.
+func newMessage(method, name, params string) *http.Request {
+	r := jsonRequest(http.MethodPost, "/mcp/std", `{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":{`+params+`,"_meta":{`+
+		`"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"v0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	r.Header.Set("Accept", "application/json, text/event-stream")
+	r.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	r.Header.Set("Mcp-Method", method)
+	if name != "" {
+		r.Header.Set("Mcp-Name", name)
+	}
+	return r
+}
+
 // A search holds the embedding model and a connection, so it must not
 // outlive its client.
 func TestMCPStopsWhenTheClientHangsUp(t *testing.T) {
 	h, _ := searchServer(t, &chunkStore{block: true}, Options{ChatTimeout: 5 * time.Second})
-	r := jsonRequest(http.MethodPost, "/mcp/std", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_go_docs","arguments":{"query":"lock"},"_meta":{`+
-		`"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"v0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`)
-	r.Header.Set("Accept", "application/json, text/event-stream")
-	r.Header.Set("MCP-Protocol-Version", "2026-07-28")
-	r.Header.Set("Mcp-Method", "tools/call")
-	r.Header.Set("Mcp-Name", "search_go_docs")
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 
 	start, w := time.Now(), httptest.NewRecorder()
-	h.ServeHTTP(w, r.WithContext(ctx))
+	h.ServeHTTP(w, newMessage("tools/call", "search_go_docs", `"name":"search_go_docs","arguments":{"query":"lock"}`).WithContext(ctx))
 	if took := time.Since(start); took < 50*time.Millisecond || took > 2*time.Second {
 		t.Errorf("the request ended after %v (%d %s), want soon after the client left at 50ms", took, w.Code, w.Body)
+	}
+}
+
+// The SDK runs a tool in its own goroutine, where a panic would end the
+// whole process: one bad search, and every team loses the server.
+func TestMCPSurvivesPanic(t *testing.T) {
+	logger, buf := captureLogs(slog.LevelInfo)
+	h, _ := searchServer(t, &chunkStore{chunks: testChunks, panics: true}, Options{Logger: logger})
+	session := mcpConnect(t, h, "/mcp/std")
+
+	if text, isError := callSearch(t, session, map[string]any{"query": "lock"}); !isError || text != "search failed" {
+		t.Errorf("error %v, text %q; want the error search failed", isError, text)
+	}
+	recs := withMsg(records(t, buf), "panic")
+	if len(recs) != 1 || recs[0]["level"] != "ERROR" || recs[0]["panic"] != "boom" || recs[0]["request_id"] == nil ||
+		!strings.Contains(fmt.Sprint(recs[0]["stack"]), "chunkStore") {
+		t.Errorf("panic records = %v, want one ERROR with the request ID, the value and the stack of the panic", recs)
+	}
+	if text, isError := callSearch(t, session, map[string]any{"query": "lock"}); isError || len(hitSources(text)) == 0 {
+		t.Errorf("the next call: error %v, text %q; want hits", isError, text)
+	}
+}
+
+// An array of calls in one request would pass the rate limit as one.
+func TestMCPRefusesBatches(t *testing.T) {
+	store := &chunkStore{chunks: testChunks}
+	h, _ := searchServer(t, store, Options{})
+	const call = `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"search_go_docs","arguments":{"query":"lock"}}}`
+	batch := "[" + fmt.Sprintf(call, 1) + "," + fmt.Sprintf(call, 2) + "," + fmt.Sprintf(call, 3) + "]"
+	for _, version := range []string{"", "2025-03-26"} { // the only revision with batches, and the default without a header
+		for _, body := range []string{batch, " \r\n\t" + batch} {
+			if w := mcpPost(h, "/mcp/std", version, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "one message") {
+				t.Errorf("version %q, body %.10q: %d %.200q, want 400 that asks for one message", version, body, w.Code, w.Body)
+			}
+		}
+	}
+	if n := store.queries.Load(); n != 0 {
+		t.Errorf("%d searches ran, want none", n)
+	}
+}
+
+func TestMCPBodyTooLargeIs413(t *testing.T) {
+	store := &chunkStore{chunks: testChunks}
+	h, _ := searchServer(t, store, Options{})
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_go_docs","arguments":{"query":"lock"}}}`
+	for size, want := range map[int]int{64 << 10: http.StatusOK, 64<<10 + 1: http.StatusRequestEntityTooLarge} {
+		body := call + strings.Repeat(" ", size-len(call))
+		if w := mcpPost(h, "/mcp/std", "2025-06-18", body); w.Code != want {
+			t.Errorf("%d bytes: %d %.200q, want %d", size, w.Code, w.Body, want)
+		}
+	}
+	if n := store.queries.Load(); n != 1 {
+		t.Errorf("%d searches ran, want only the one at the limit", n)
+	}
+}
+
+// A client may ask to be told when the tools change. They never do, and an
+// open stream would hold up every shutdown.
+func TestMCPHoldsNoStream(t *testing.T) {
+	h, _ := searchServer(t, &chunkStore{chunks: testChunks}, Options{})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	start, w := time.Now(), httptest.NewRecorder()
+	h.ServeHTTP(w, newMessage("subscriptions/listen", "", `"notifications":{"toolsListChanged":true}`).WithContext(ctx))
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("subscriptions/listen stayed open for %v, want it closed at once (%d %s)", took, w.Code, w.Body)
+	}
+
+	r := newRequest(http.MethodGet, "/mcp/std", nil)
+	r.Header.Set("Accept", "text/event-stream")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET: status %d, want 405", w.Code)
+	}
+}
+
+func TestMCPStopsAtChatTimeout(t *testing.T) {
+	h, _ := searchServer(t, &chunkStore{block: true}, Options{ChatTimeout: 50 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second) // ends the test without the limit
+	defer cancel()
+	start, w := time.Now(), httptest.NewRecorder()
+	h.ServeHTTP(w, newMessage("tools/call", "search_go_docs", `"name":"search_go_docs","arguments":{"query":"lock"}`).WithContext(ctx))
+	if took := time.Since(start); !strings.Contains(w.Body.String(), `"text":"search failed"`) || took > time.Second {
+		t.Errorf("%d %s after %v; want search failed soon after the 50ms timeout", w.Code, w.Body, took)
+	}
+}
+
+// One call is one access line and one search line, and the query is text
+// about private code. A refused call must not put it in the log either.
+func TestMCPLogsQueryOnlyAtDebug(t *testing.T) {
+	const query = "acme internal billing client retry"
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		logger, buf := captureLogs(level)
+		h, _ := searchServer(t, &chunkStore{chunks: testChunks}, Options{Logger: logger})
+		atStart := len(records(t, buf))
+		const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_go_docs","arguments":{"query":"` + query + `"%s}}}`
+		mcpPost(h, "/mcp/std", "2025-06-18", fmt.Sprintf(call, ""))
+		mcpPost(h, "/mcp/std", "2025-06-18", fmt.Sprintf(call, `,"k":99`))
+
+		recs := records(t, buf)[atStart:]
+		if n := len(withMsg(recs, "search")); n != 1 {
+			t.Errorf("%v: %d search lines, want 1", level, n)
+		}
+		if level == slog.LevelInfo && len(recs) != 3 {
+			t.Errorf("%d records for two calls, want two access lines and one search line: %v", len(recs), recs)
+		}
+		if logged := strings.Contains(buf.String(), query); logged != (level == slog.LevelDebug) {
+			t.Errorf("%v: query text in the log = %v, want it only at debug\n%s", level, logged, buf)
+		}
 	}
 }
 

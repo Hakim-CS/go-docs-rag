@@ -120,7 +120,11 @@ func (s *Server) require(need keys.Scope) func(http.Handler) http.Handler {
 				return
 			}
 			if !k.Scope.Allows(need) {
-				http.Error(w, fmt.Sprintf("this route needs a %s key", need), http.StatusForbidden)
+				article := "a"
+				if need == keys.Admin {
+					article = "an"
+				}
+				http.Error(w, fmt.Sprintf("this route needs %s %s key", article, need), http.StatusForbidden)
 				return
 			}
 			next.ServeHTTP(w, r)

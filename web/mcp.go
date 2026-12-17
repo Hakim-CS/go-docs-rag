@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -12,6 +14,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// mcpMaxBodyBytes caps one message. The longest valid call is under 15 KB
+// (a 2048-byte query with every byte escaped); real ones are under 3 KB.
+const mcpMaxBodyBytes = 64 << 10
 
 // searchToolSchema is written out, not derived from searchToolArgs: the
 // limits are those of /v1/search, and an unknown argument is an error, so
@@ -25,6 +31,9 @@ var searchToolSchema = json.RawMessage(fmt.Sprintf(`{
   "required": ["query"],
   "additionalProperties": false
 }`, searchMaxQueryBytes, searchMaxK, searchDefaultK))
+
+// errSearchFailed is all a client hears about an internal error.
+var errSearchFailed = errors.New("search failed")
 
 type searchToolArgs struct {
 	Query string `json:"query"`
@@ -51,6 +60,23 @@ func (s *Server) mcpHandler() http.Handler {
 			http.Error(w, "search is not configured (no database)", http.StatusServiceUnavailable)
 			return
 		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes))
+		if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("a message can be at most %d bytes", tooLarge.Limit), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if err != nil {
+			http.Error(w, "could not read the request body", http.StatusBadRequest)
+			return
+		}
+		// Only revision 2025-03-26 has batches. One would run many searches
+		// for one request of the rate limit.
+		if bytes.HasPrefix(bytes.TrimLeft(body, " \t\r\n"), []byte("[")) {
+			http.Error(w, "send one message per request, not a batch", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+
 		// Checked on every message, so a wrong name in a client's
 		// configuration shows when it connects, not at the first search.
 		if project := chi.URLParam(r, "project"); project != "" {
@@ -96,7 +122,12 @@ func (s *Server) mcpServer(r *http.Request) *mcp.Server {
 
 	srv := mcp.NewServer(
 		&mcp.Implementation{Name: "go-docs-rag", Version: "v1"}, // the API's version, as in /v1
-		&mcp.ServerOptions{Instructions: instructions},
+		&mcp.ServerOptions{
+			Instructions: instructions,
+			// The tools never change. The default announces changes, and
+			// clients then hold a stream open, which a shutdown waits for.
+			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		},
 	)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_go_docs",
@@ -110,9 +141,17 @@ func (s *Server) mcpServer(r *http.Request) *mcp.Server {
 
 // searchTool runs search for a tool call. The SDK has checked the
 // arguments against the schema and turns an error into a tool result that
-// the model reads, so an error may hold only what the client may see.
+// the model reads, so an error may hold only what the client may see. It
+// runs the tool in its own goroutine, out of reach of observe's recover: a
+// panic here would end the process.
 func (s *Server) searchTool(project string) mcp.ToolHandlerFor[searchToolArgs, any] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, args searchToolArgs) (*mcp.CallToolResult, any, error) {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, args searchToolArgs) (res *mcp.CallToolResult, _ any, err error) {
+		defer func() {
+			if v := recover(); v != nil {
+				s.logPanic(ctx, v)
+				res, err = nil, errSearchFailed
+			}
+		}()
 		query, err := checkQuery("query", args.Query)
 		if err != nil {
 			return nil, nil, err
@@ -120,7 +159,7 @@ func (s *Server) searchTool(project string) mcp.ToolHandlerFor[searchToolArgs, a
 		resp, err := s.search(ctx, searchParams{query: query, project: project, k: args.K})
 		if err != nil {
 			s.logger.ErrorContext(ctx, "request failed", "reason", "search failed", "err", err)
-			return nil, nil, errors.New("search failed")
+			return nil, nil, errSearchFailed
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: passagesText(resp)}}}, nil, nil
 	}
