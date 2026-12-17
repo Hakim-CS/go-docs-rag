@@ -50,12 +50,15 @@ type chunkStore struct {
 	chunks []chunk
 	err    error
 	block  bool // Query waits for its context to end
+
+	queries atomic.Int32
 }
 
 func (c *chunkStore) ReplaceSource(context.Context, string, []vector.Document) error { return nil }
 func (c *chunkStore) Ping(context.Context) error                                     { return nil }
 
 func (c *chunkStore) Query(ctx context.Context, _ []float32, k int, project string) ([]vector.Result, error) {
+	c.queries.Add(1)
 	if c.block {
 		<-ctx.Done()
 		return nil, ctx.Err()

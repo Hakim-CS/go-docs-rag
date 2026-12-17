@@ -19,8 +19,8 @@
 | `RAG_MODE` | `repl` (default): terminal chat plus the web server and watcher. `serve`: only the web server and watcher, until SIGINT or SIGTERM; the process exits with an error if the server cannot listen. The `-serve` flag does the same. `worker`: only the index workers and, with `METRICS_ADDR`, the metrics server: no web server, watcher, seed or REPL. It needs `DATABASE_URL` and `INDEX_WORKERS` of 1 or more, and exits with an error if the database can't be opened. The `-worker` flag does the same (with `-serve` it is a usage error). See [Scaling indexing](#scaling-indexing). |
 | `VISION_MODEL` | Optional model for `/api/caption`. |
 | `PUBLIC_READ` | `true` (or `1`) opens the read routes (chat, source status, images) to requests without a key on a non-loopback bind. Anything else, a typo included, keeps them closed. Write and admin routes always need a key there. Default off; the compose file turns it on unless the environment or `.env` sets `PUBLIC_READ=false`. Do that before pushing private docs (see [Access rules](#access-rules)). |
-| `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). It also bounds one `/v1/search` request. The query rewrite has its own 15 s limit and then falls back to the last user message. |
-| `RATE_LIMIT_PER_MIN` | Requests per minute over every `/api` and `/v1` route together (default 30; 429 when exceeded), counted per key when a valid key is sent and per client IP otherwise. The IP is the TCP peer address, so behind a reverse proxy all requests without a key share the proxy's budget. |
+| `CHAT_TIMEOUT` | Limit for one chat request, retrieval plus the streamed answer (Go duration, default `120s`). It also bounds one search, over `/v1/search` or MCP. The query rewrite has its own 15 s limit and then falls back to the last user message. |
+| `RATE_LIMIT_PER_MIN` | Requests per minute over every `/api`, `/v1` and `/mcp` route together (default 30; 429 when exceeded), counted per key when a valid key is sent and per client IP otherwise. The IP is the TCP peer address, so behind a reverse proxy all requests without a key share the proxy's budget. |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. See [Logs](#logs). |
 | `METRICS_ADDR` | Address of a second listener that serves only `/metrics` (Prometheus format), for example `127.0.0.1:9090`. Must use another port than `HTTP_ADDR`. Default empty (off). The compose file sets `0.0.0.0:9090` without publishing it. See [Metrics](#metrics). |
 | `INDEX_WORKERS` | Index jobs this process runs at once (default 1). Each worker chunks and embeds one source at a time; with a CPU embedding model more workers mostly compete for the same cores. `0` runs no workers in this process: set it on the API process when `worker` replicas do the indexing. See [Database](#database). |
@@ -123,14 +123,14 @@ Only the key goes to stdout; a note with its ID, prefix and scope goes to stderr
 | Scope needed | Routes |
 | --- | --- |
 | none | `/healthz`, `/readyz`, `/chat` (the page) |
-| `read` | `POST /api/chat/stream`, `GET /v1/search`, `GET /v1/sources/*`, `GET /images/*` |
+| `read` | `POST /api/chat/stream`, `GET /v1/search`, `/mcp`, `/mcp/{project}`, `GET /v1/sources/*`, `GET /images/*` |
 | `write` | `POST /v1/packages`, `PUT /v1/projects/{name}/sources`, `POST /api/upload`, `POST /api/upload/image`, `POST /api/caption` |
 | `admin` | `POST /v1/projects`, `GET /v1/keys`, `POST /v1/keys`, `DELETE /v1/keys/{id}` |
 
 - **A key that is sent is always checked.** If `Authorization: Bearer <key>` names a key that is unknown or revoked, the answer is 401 on every bind, so a wrong key is never quietly treated as no key. A key anywhere else (the query string, another header) is ignored: URLs end up in logs and browser history. If the database can't be reached, the check fails with 500, never 401. Without a database there are no keys, and the header is ignored.
 - **Loopback bind** (`HTTP_ADDR` on `127.0.0.1`, `::1` or `localhost`): every route is open, for local use. The request's `Host` must then name this machine too (`localhost` or a loopback IP, any port), otherwise the answer is 403. This stops DNS rebinding, where a web site's own name starts to point at 127.0.0.1.
 - **Any other bind:** each route needs a key with its scope. No key is 401 with `WWW-Authenticate: Bearer`; a key with too small a scope is 403. `PUBLIC_READ` opens the read routes; write and admin routes always need a key. `Host` is not checked here, because the server can't know its public names. So with `PUBLIC_READ` a page that uses DNS rebinding can read whatever the server holds, also when the port is published on 127.0.0.1 only, as in the compose file. Set it to `false` before pushing private docs.
-- **Requests from other web sites** are refused with 403 on every bind, unless they are `GET`, `HEAD` or `OPTIONS`: a page you visit can't upload a document through your browser. The server looks at `Sec-Fetch-Site`, and where a browser doesn't send it (plain HTTP to any name but localhost) it compares `Origin` with `Host`. Programs such as `curl` and `rag push` send neither and are not affected. A reverse proxy must pass on the browser's `Host` with its port (nginx: `proxy_set_header Host $http_host;`); without it, the chat page gets 403 over plain HTTP.
+- **Requests from other web sites** are refused with 403 on every bind, unless they are `GET`, `HEAD` or `OPTIONS`: a page you visit can't upload a document through your browser. The server looks at `Sec-Fetch-Site`, and where a browser doesn't send it (plain HTTP to any name but localhost) it compares `Origin` with `Host`. Programs such as `curl`, `rag push` and MCP clients send neither and are not affected. A reverse proxy must pass on the browser's `Host` with its port (nginx: `proxy_set_header Host $http_host;`); without it, the chat page gets 403 over plain HTTP.
 - At startup the app logs one line, `http access`, with `keys_required` (false on loopback) and `public_read`. **A reverse proxy on the same host that forwards to a loopback bind makes every route open** to whoever reaches the proxy: bind the app to a non-loopback address and use keys instead. The `Host` check doesn't catch this: by default nginx sends the address it forwards to as `Host`.
 - `UPLOAD_API_KEY` is gone. If it is still set, the app logs a warning and ignores it; uploads on a public bind need a write key.
 - The chat page never sends a key. It shows its upload buttons only on a loopback bind, and when reads need a key it says so and disables the input.
@@ -162,6 +162,7 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8080/v1/keys/2
 | `POST` | `/api/chat/stream` | `{"messages":[...]}` → SSE `delta` / `done` / `error` events. Only `user`/`assistant` roles are accepted. Requires `Content-Type: application/json` (415 otherwise) and a body of at most 1 MB (413). |
 | `POST` | `/api/upload` | Queue a `.txt` / `.md` file for indexing. It is stored as source `upload/<timestamp>-<name>`, so it never replaces a corpus document. Answers `202 {"source", "job_id", "status": "queued", "status_url"}`; follow `status_url` until `status` is `indexed` (or `failed`). Text that is blank or not UTF-8 gets 400; no database, 503. |
 | `GET` | `/v1/search?q=...&project=...&k=...` | Search without the chat model: `{"project", "refused", "not_indexed", "hits": [{"score", "source", "module", "version", "package", "chunk_id", "text"}]}`, best hit first. `module`, `version` and `package` appear only on hits from a [pushed package](#pushing-package-docs). `q` is required, at most 2048 bytes after trimming, valid UTF-8. `k` is 1 to 20 (default 5). `project` is optional (without it, search covers every chunk); an invalid name is 400, an unknown one 404. `refused` is true when even the best hit is below `RETRIEVAL_MIN_SCORE`; then `hits` is `[]`. `project` and `not_indexed` appear only with a project: `not_indexed` counts its sources that are queued or failed, so the results may be incomplete. Same retriever as the chat, and no chat-model call. No database: 503. |
+| `POST` | `/mcp/{project}`, `/mcp` | The same search for AI coding tools, over [MCP](#mcp). |
 | `GET` | `/v1/sources/{name}` | A source's indexing state: `{"source", "status", "chunks", "indexed_at", "job_id", "job_status", "attempts"}`, or 404. `status` is `queued`, `indexed` or `failed`; the stored error stays in the server (it can name internal hosts). The name is the rest of the path, so `upload/...` names work; escape spaces and `%`. |
 | `POST` | `/v1/packages` | Queue one Go package's docs. See [Pushing package docs](#pushing-package-docs). |
 | `PUT` | `/v1/projects/{name}/sources` | Replace a project's whole set of sources. See [Pushing package docs](#pushing-package-docs). |
@@ -171,7 +172,7 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8080/v1/keys/2
 | `GET` | `/healthz` | Liveness: the process is up. |
 | `GET` | `/readyz` | Readiness: 200 when the vector store answers a ping within 2 s, 503 otherwise. |
 
-Every response carries an `X-Request-Id` header (see [Logs](#logs)). Each route needs a key with its scope on a non-loopback bind (see [Access rules](#access-rules)); the admin routes are under [Admin API](#admin-api). Every `/api` and `/v1` route shares one rate limit (`RATE_LIMIT_PER_MIN`). Error responses carry a generic message; the details go to the server log.
+Every response carries an `X-Request-Id` header (see [Logs](#logs)). Each route needs a key with its scope on a non-loopback bind (see [Access rules](#access-rules)); the admin routes are under [Admin API](#admin-api). Every `/api`, `/v1` and `/mcp` route shares one rate limit (`RATE_LIMIT_PER_MIN`). Error responses carry a generic message; the details go to the server log.
 
 ```sh
 curl -H "Authorization: Bearer $WRITE_KEY" -F file=@notes.md http://127.0.0.1:8080/api/upload
@@ -179,6 +180,22 @@ curl -H "Authorization: Bearer $WRITE_KEY" -F file=@notes.md http://127.0.0.1:80
 curl http://127.0.0.1:8080/v1/sources/upload/1765620000000000000-notes.md
 curl -H "Authorization: Bearer $READ_KEY" 'http://127.0.0.1:8080/v1/search?q=how+do+I+wrap+an+error&project=std&k=2'
 # {"project":"std","refused":false,"not_indexed":0,"hits":[{"score":0.73739284,"source":"errors.txt","chunk_id":"errors.txt#0","text":"package errors // import \"errors\"\nPackage errors implements functions to manipulate errors..."},...]}
+```
+
+### MCP
+
+AI coding tools search the docs over the [Model Context Protocol](https://modelcontextprotocol.io) (streamable HTTP). The URL picks the project: `/mcp/{project}` searches that project, `/mcp` every chunk on the server. The server keeps no session, so any replica can answer any message, and a restart disconnects nobody.
+
+- **One read-only tool,** `search_go_docs`, with `query` (required, at most 2048 bytes) and `k` (1 to 20, default 5). It runs the search of `/v1/search`, with the same floor. An argument outside these limits, or one the tool doesn't have, is a tool error that names it, so the model can correct the call.
+- **The answer is text,** best passage first. Each one has a header line, then its text indented by four spaces. Package docs are written by other people, so a line that starts at the margin is always the server's own: no passage can look like another one's header. This doesn't stop a passage from containing instructions; the first line tells the model that it is reference text.
+- **Nothing close enough** is a normal answer that says so, not an error. While some of the project's sources are queued or failed, one line says how many.
+- An unknown project is 404 and an invalid name 400 on every message, so a typo in a client's configuration shows when it connects. No database: 503.
+- Each message counts as one request of `RATE_LIMIT_PER_MIN`. A client sends two or three to connect, then one per search.
+
+```sh
+curl -H "Authorization: Bearer $READ_KEY" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_go_docs","arguments":{"query":"how do I wrap an error","k":2}}}' \
+  http://127.0.0.1:8080/mcp/std
 ```
 
 ### Pushing package docs

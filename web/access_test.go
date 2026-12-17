@@ -216,6 +216,8 @@ func guardedRoutes() []guardedRoute {
 		{keys.Read, func(*testing.T) *http.Request { return newRequest(http.MethodGet, "/v1/sources/x", nil) }, http.StatusNotFound},
 		// No retriever in accessServer: the handler answers 503.
 		{keys.Read, func(*testing.T) *http.Request { return newRequest(http.MethodGet, "/v1/search?q=x", nil) }, http.StatusServiceUnavailable},
+		{keys.Read, func(*testing.T) *http.Request { return jsonRequest(http.MethodPost, "/mcp", "{}") }, http.StatusServiceUnavailable},
+		{keys.Read, func(*testing.T) *http.Request { return jsonRequest(http.MethodPost, "/mcp/team-a", "{}") }, http.StatusServiceUnavailable},
 		{keys.Write, func(t *testing.T) *http.Request {
 			return multipartUpload(t, "/api/upload", "file", "notes.txt", "some notes")
 		}, http.StatusAccepted},
@@ -284,6 +286,8 @@ func TestEveryRouteHasItsScope(t *testing.T) {
 		{http.MethodPost, "/api/chat/stream", keys.Read},
 		{http.MethodGet, "/v1/sources/x", keys.Read},
 		{http.MethodGet, "/v1/search?q=x", keys.Read},
+		{http.MethodPost, "/mcp", keys.Read},
+		{http.MethodPost, "/mcp/team-a", keys.Read},
 		{http.MethodGet, "/images/a.png", keys.Read},
 		{http.MethodPost, "/api/upload", keys.Write},
 		{http.MethodPost, "/api/upload/image", keys.Write},
