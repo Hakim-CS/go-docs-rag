@@ -2,7 +2,6 @@ package web
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,7 +9,7 @@ import (
 
 // jsonRequest builds a request with a JSON body.
 func jsonRequest(method, path, body string) *http.Request {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := newRequest(method, path, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	return r
 }
@@ -31,7 +30,7 @@ func TestCreateKeyRouteShowsKeyOnce(t *testing.T) {
 		t.Fatalf("create body = %v", created)
 	}
 
-	w = call(t, h, httptest.NewRequest(http.MethodGet, "/v1/keys", nil), adminKey)
+	w = call(t, h, newRequest(http.MethodGet, "/v1/keys", nil), adminKey)
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), raw) {
 		t.Fatalf("list: status %d, body %q; want 200 without the key", w.Code, w.Body)
 	}
@@ -82,13 +81,13 @@ func TestRevokedKeyIsRejected(t *testing.T) {
 	id := int64(created["id"].(float64))
 
 	status := func() int {
-		return call(t, h, httptest.NewRequest(http.MethodGet, "/v1/sources/x", nil), raw).Code
+		return call(t, h, newRequest(http.MethodGet, "/v1/sources/x", nil), raw).Code
 	}
 	if got := status(); got != http.StatusNotFound {
 		t.Fatalf("before revoke: %d, want 404 (past the guard)", got)
 	}
 	for range 2 { // revoking twice is not an error
-		w := call(t, h, httptest.NewRequest(http.MethodDelete, "/v1/keys/"+strconv.FormatInt(id, 10), nil), adminKey)
+		w := call(t, h, newRequest(http.MethodDelete, "/v1/keys/"+strconv.FormatInt(id, 10), nil), adminKey)
 		if w.Code != http.StatusNoContent {
 			t.Fatalf("revoke: status %d, body %q", w.Code, w.Body)
 		}
@@ -101,10 +100,10 @@ func TestRevokedKeyIsRejected(t *testing.T) {
 func TestRevokeUnknownKeyIs404(t *testing.T) {
 	s, _ := accessServer(t, publicAddr, false, Options{})
 	h := s.Routes()
-	if w := call(t, h, httptest.NewRequest(http.MethodDelete, "/v1/keys/999", nil), adminKey); w.Code != http.StatusNotFound {
+	if w := call(t, h, newRequest(http.MethodDelete, "/v1/keys/999", nil), adminKey); w.Code != http.StatusNotFound {
 		t.Errorf("unknown id: status %d, want 404", w.Code)
 	}
-	if w := call(t, h, httptest.NewRequest(http.MethodDelete, "/v1/keys/abc", nil), adminKey); w.Code != http.StatusBadRequest {
+	if w := call(t, h, newRequest(http.MethodDelete, "/v1/keys/abc", nil), adminKey); w.Code != http.StatusBadRequest {
 		t.Errorf("id abc: status %d, want 400", w.Code)
 	}
 }
@@ -134,7 +133,7 @@ func TestAdminRoutesNeedJSON(t *testing.T) {
 	s, _ := accessServer(t, publicAddr, false, Options{})
 	h := s.Routes()
 	for _, path := range []string{"/v1/keys", "/v1/projects"} {
-		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"name":"x","scope":"read"}`))
+		r := newRequest(http.MethodPost, path, strings.NewReader(`{"name":"x","scope":"read"}`))
 		r.Header.Set("Content-Type", "text/plain")
 		if w := call(t, h, r, adminKey); w.Code != http.StatusUnsupportedMediaType {
 			t.Errorf("%s text/plain: status %d, want 415", path, w.Code)
@@ -150,9 +149,9 @@ func TestAdminRoutesNeedJSON(t *testing.T) {
 func TestAdminRoutesWithoutDatabaseAre503(t *testing.T) {
 	h := newTestServer(t, "", Options{HTTPAddr: loopbackAddr}).Routes()
 	for _, r := range []*http.Request{
-		httptest.NewRequest(http.MethodGet, "/v1/keys", nil),
+		newRequest(http.MethodGet, "/v1/keys", nil),
 		jsonRequest(http.MethodPost, "/v1/keys", `{"name":"ci","scope":"read"}`),
-		httptest.NewRequest(http.MethodDelete, "/v1/keys/1", nil),
+		newRequest(http.MethodDelete, "/v1/keys/1", nil),
 		jsonRequest(http.MethodPost, "/v1/projects", `{"name":"a"}`),
 	} {
 		if w := call(t, h, r, ""); w.Code != http.StatusServiceUnavailable {

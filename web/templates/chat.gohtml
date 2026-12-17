@@ -15,7 +15,7 @@
     </header>
 
     {{if .KeyRequired}}
-    <p id="keyNotice" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900 ring-1 ring-amber-200">This server needs an API key. Use GET /v1/search with a read key.</p>
+    <p id="keyNotice" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900 ring-1 ring-amber-200">This server needs an API key. With a read key, use GET /v1/search, or /mcp/{project} in an AI coding tool.</p>
     {{end}}
 
     <div id="log" class="flex-1 space-y-3 overflow-y-auto rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200"></div>

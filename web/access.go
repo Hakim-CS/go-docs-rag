@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,30 @@ type keyCtxKey struct{}
 func keyFrom(ctx context.Context) (keys.Key, bool) {
 	k, ok := ctx.Value(keyCtxKey{}).(keys.Key)
 	return k, ok
+}
+
+// refuseOtherSites stops a page on another site from reaching this server
+// through a visitor's browser, which may run on the machine or network the
+// server trusts. Cross-site requests that can change something are refused
+// on every bind; clients that are not browsers don't send the headers this
+// looks at. On a loopback bind, where every route is open, the Host must be
+// a loopback name too: with DNS rebinding a foreign name points at
+// 127.0.0.1, and the browser then sees one site. Other binds can't know
+// their own names, so Host is not checked there.
+func (s *Server) refuseOtherSites(next http.Handler) http.Handler {
+	crossOrigin := http.NewCrossOriginProtection()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// URL.Hostname drops the port and the brackets of an IPv6 address.
+		if s.loopback && !isLoopbackHost((&url.URL{Host: r.Host}).Hostname()) {
+			http.Error(w, "this server only answers to localhost", http.StatusForbidden)
+			return
+		}
+		if err := crossOrigin.Check(r); err != nil {
+			http.Error(w, "requests from another site are refused", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // authenticate checks a key sent as "Authorization: Bearer <key>". A key
@@ -95,7 +120,11 @@ func (s *Server) require(need keys.Scope) func(http.Handler) http.Handler {
 				return
 			}
 			if !k.Scope.Allows(need) {
-				http.Error(w, fmt.Sprintf("this route needs a %s key", need), http.StatusForbidden)
+				article := "a"
+				if need == keys.Admin {
+					article = "an"
+				}
+				http.Error(w, fmt.Sprintf("this route needs %s %s key", article, need), http.StatusForbidden)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -141,9 +170,12 @@ func (s *Server) logAccessMode() {
 // connections. ":8080" and "0.0.0.0:8080" listen on every interface.
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
+	return err == nil && isLoopbackHost(host)
+}
+
+// isLoopbackHost reports whether host, without a port, names this machine:
+// localhost or a loopback IP.
+func isLoopbackHost(host string) bool {
 	if host == "localhost" {
 		return true
 	}
