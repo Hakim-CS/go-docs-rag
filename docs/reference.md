@@ -200,6 +200,46 @@ curl -H "Authorization: Bearer $READ_KEY" -H 'Content-Type: application/json' -H
   http://127.0.0.1:8080/mcp/std
 ```
 
+### Connecting Claude Code
+
+Give each repository its own project's URL. Claude Code reads the server's instructions when it starts and loads the tool through its tool search when a question needs it. In a test with Claude Code 2.1.353 and a made-up private module, it searched before it answered each of three questions, and every answer had the fact from the docs. Asked without the server, it didn't know the fact.
+
+**For one person:**
+
+```sh
+claude mcp add --transport http godocs https://docs.example.com/mcp/myapp --header "Authorization: Bearer $GODOCS_KEY"
+```
+
+Claude Code keeps the key in `~/.claude.json`. For a server on your own machine (a loopback bind), leave out `--header`: no key is needed.
+
+**For a team,** commit a `.mcp.json` at the root of the repository. It holds no key: Claude Code fills in `${GODOCS_URL}` and `${GODOCS_KEY}` from each developer's environment.
+
+```json
+{"mcpServers": {"godocs": {
+  "type": "http",
+  "url": "${GODOCS_URL}/mcp/myapp",
+  "headers": {"Authorization": "Bearer ${GODOCS_KEY}"}
+}}}
+```
+
+Each developer runs `claude` once in the repository and approves the server.
+
+- **One read key per developer** (`POST /v1/keys` with `"scope": "read"`). The rate limit counts per key, so one busy session doesn't slow down the others, and a key can be revoked alone. Don't hand out the write key that CI pushes with.
+- **The standard library** is not in a project. To search it too, add a second server with `/mcp/std`.
+- **`/mcp` searches everything:** every project, so several versions of one module side by side, and also uploads and watched files, which belong to no project. Use it for those. A repository should use its own project's URL.
+
+**Troubleshooting.** The messages as `claude mcp list` shows them (Claude Code 2.1.353):
+
+| Message | Cause |
+| --- | --- |
+| `Dynamic Client Registration rejected (HTTP 404)` | No `Authorization` header is configured, but the server needs a key. Claude Code then tries OAuth, which this server doesn't offer. |
+| `Server rejected the configured Authorization header (HTTP 401) ... invalid API key` | The key is wrong or revoked. Or `GODOCS_KEY` is not set: then the text `${GODOCS_KEY}` is sent as the key, and a loopback server refuses it too. A warning below the list names the variable: `Missing environment variables: GODOCS_KEY`. |
+| `'url' is not a valid URL` | `GODOCS_URL` is not set (the same warning names it). |
+| `MCP endpoint not found` | The project in the URL doesn't exist. |
+| `ECONNREFUSED` | Nothing listens at that address: the server is down, or the port is wrong. |
+| `Pending approval` | A server from `.mcp.json` that this developer hasn't approved yet. Run `claude` in the repository and approve it. |
+| `Connected · tools fetch failed — Error POSTing to endpoint: Too Many Requests` | This key is over `RATE_LIMIT_PER_MIN`. In a session, a search then ends with the tool error `Error POSTing to endpoint: Too Many Requests`, and the model doesn't learn how long to wait (in the test it tried once more at once, then told the user it had no answer). Give each developer a key, or raise the limit. |
+
 ### Pushing package docs
 
 [`rag push`](#rag-push) does this for a whole Go module; this is the API under it. A project's dependencies reach the server in two steps, both with a `write` key and JSON bodies (`Content-Type: application/json`, otherwise 415). An admin creates the project first ([Admin API](#admin-api)).
@@ -298,6 +338,6 @@ go test -race ./...
 TEST_DATABASE_URL=postgres://rag:eval@localhost:5433/rag_eval?sslmode=disable go test ./...
 ```
 
-The `docker` job builds the image and runs it with Postgres and Ollama. It checks that the server gets ready and that search without a key answers 401. Then it creates a key with `rag admin create-key` and a project, pushes the dependency docs of the small module in `push/testdata/app` with `rag push`, and waits up to about two minutes until they are indexed. The top search hit must be the right function. At the end `docker stop` must exit 0. When a step fails, the job prints the server log.
+The `docker` job builds the image and runs it with Postgres and Ollama. It checks that the server gets ready and that search without a key answers 401. Then it creates a key with `rag admin create-key` and a project, pushes the dependency docs of the small module in `push/testdata/app` with `rag push`, and waits up to about two minutes until they are indexed. The top search hit must be the right function. Then it calls the tool over MCP with `curl`, as an AI coding tool would: without a key the answer must be 401, with the key the hit must be the same function. At the end `docker stop` must exit 0. When a step fails, the job prints the server log.
 
 The migration tests create and drop their own databases on that server, so its user needs `CREATEDB` (the compose and CI users are superusers).
