@@ -7,9 +7,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"time"
+
 	"github.com/Hakim-CS/go-docs-rag/llm"
 	"github.com/Hakim-CS/go-docs-rag/vector"
-	"slices"
 )
 
 const (
@@ -30,6 +32,8 @@ type Options struct {
 	// TopK. The floor still gates on the vector scores, before reranking.
 	Reranker   *Reranker
 	Candidates int
+	// Metrics, when set, records each search's stages and result.
+	Metrics *Metrics
 }
 
 // SearchResult is one retrieved chunk, independent of prompt format.
@@ -53,6 +57,7 @@ type Retriever struct {
 	candidates int    // hits the reranker sees
 	fetch      int    // hits requested from the store
 	project    string // "" searches every chunk
+	metrics    *Metrics
 }
 
 func New(embedder llm.Embedder, store vector.Store, opts Options) *Retriever {
@@ -68,6 +73,7 @@ func New(embedder llm.Embedder, store vector.Store, opts Options) *Retriever {
 		minScore:   opts.MinScore,
 		reranker:   opts.Reranker,
 		candidates: cmp.Or(opts.Candidates, defaultCandidates),
+		metrics:    opts.Metrics,
 	}
 	r.fetch = r.fetchFor(topK)
 	return r
@@ -110,13 +116,22 @@ func (r *Retriever) Search(ctx context.Context, history []llm.Message) ([]Search
 	if query == "" {
 		return nil, nil
 	}
+	results, err := r.search(ctx, query)
+	r.metrics.searched(ctx, len(results), err)
+	return results, err
+}
 
+func (r *Retriever) search(ctx context.Context, query string) ([]SearchResult, error) {
+	start := time.Now()
 	vec, err := r.embedder.EmbedQuery(ctx, query)
+	r.metrics.observe(stageEmbed, start)
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
 
+	start = time.Now()
 	hits, err := r.store.Query(ctx, vec, r.fetch, r.project)
+	r.metrics.observe(stageDB, start)
 	if err != nil {
 		return nil, fmt.Errorf("vector query: %w", err)
 	}

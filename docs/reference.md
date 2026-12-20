@@ -91,11 +91,15 @@ With `METRICS_ADDR` set, the app serves Prometheus metrics at `/metrics` on that
 | `index_job_duration_seconds` | histogram, buckets 1 s to 1 h: claim to the end of the write, per finished attempt | none |
 | `index_chunks_embedded_total` | counter: chunks embedded, also those of a superseded job (it measures embedding work) | none |
 | `index_jobs` | gauge: jobs in the database, counted at scrape time (one `GROUP BY` query, 2 s timeout); every status is reported, 0 included | `status`: `queued`, `running`, `done`, `failed`, `superseded` |
+| `search_stage_duration_seconds` | histogram, buckets 1 ms to 10 s: one stage of a search, recorded also when it fails | `stage`: `embed` (the embedding model call) or `db` (the vector query, with the wait for a connection) |
+| `searches_total` | counter: searches by how they ended | `result`: `hits`, `refused` (nothing reached the floor, or nothing is indexed), `error` (a timeout too) or `canceled` (the client went away) |
 | `db_pool_acquired_conns`, `db_pool_idle_conns`, `db_pool_total_conns`, `db_pool_max_conns` | gauges from the connection pool | none |
 | `db_pool_acquire_wait_seconds_total` | counter: time callers waited because no connection was idle (one was opening, or all were in use). Growing fast with `acquired` = `max`: the pool is too small | none |
 | `go_*`, `process_*` | Go runtime and process (CPU, memory, open files) | none |
 
 `route` is the same value as in the access log: the matched pattern (`/images/*`, not the file name) or `unmatched`. `method` is one of the standard methods or `other`. Both are bounded, so random paths and invented methods can't create new series.
+
+Every search is counted: `GET /v1/search`, MCP and the chat use the same retriever (the eval records nothing). The two stages show which part is slow: the model or the database. Not in either stage: the rewrite of a chat follow-up (a chat model call) and the JSON of the answer. When `db` grows, compare it with `db_pool_acquire_wait_seconds_total`: the wait for a connection is part of `db`.
 
 The job counters are per process: sum them over the API and worker replicas. `index_jobs` reads the shared table, so every replica reports the same numbers; use one of them (`max`), not the sum. If the database can't answer, `index_jobs` is left out of that scrape (never reported as 0) and the error is logged; the other metrics are still served, so the pool metrics can show the outage. Attempts cut short by shutdown or a lost lease are not counted as finished: they are logged (`result` `interrupted` or `lease_lost`) and finish later on some worker.
 

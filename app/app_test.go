@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -243,5 +244,61 @@ func TestServeWithoutChatModel(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("chat: status %d, want 503", resp.StatusCode)
+	}
+}
+
+// The retriever's metrics must reach /metrics: a search through the real
+// app is counted there.
+func TestSearchMetricsAreServed(t *testing.T) {
+	embeddings := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"object":"list","model":"e","data":[{"object":"embedding","index":0,"embedding":[1,0,0]}]}`)
+	}))
+	t.Cleanup(embeddings.Close)
+	addr := freeAddr(t)
+	cfg := serveConfig(t, addr)
+	cfg.DatabaseURL = dbtest.Fresh(t)
+	cfg.EmbeddingBaseURL = embeddings.URL + "/v1"
+	cfg.MetricsAddr = freeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+
+	var resp *http.Response
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		var err error
+		if resp, err = http.Get("http://" + addr + "/v1/search?q=lock+a+mutex"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server not up: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("search: status %d", resp.StatusCode)
+	}
+
+	resp, err := http.Get("http://" + cfg.MetricsAddr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{
+		`search_stage_duration_seconds_count{stage="embed"} 1`,
+		`search_stage_duration_seconds_count{stage="db"} 1`,
+		`searches_total{result="refused"} 1`,
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("metrics have no %s", want)
+		}
 	}
 }
