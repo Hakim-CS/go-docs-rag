@@ -212,3 +212,36 @@ func TestUploadAPIKeyIsIgnoredWithAWarning(t *testing.T) {
 		}
 	}
 }
+
+// OPENAI_MODEL=none must reach the server: chat answers 503.
+func TestServeWithoutChatModel(t *testing.T) {
+	addr := freeAddr(t)
+	cfg := serveConfig(t, addr)
+	cfg.Model = config.ChatOff
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+
+	var resp *http.Response
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		var err error
+		resp, err = http.Post("http://"+addr+"/api/chat/stream", "application/json", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server not up: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("chat: status %d, want 503", resp.StatusCode)
+	}
+}

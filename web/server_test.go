@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -601,5 +603,40 @@ func TestChatPageShowsOnlyWorkingUploadControls(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A server without a chat model sends chat clients to what still works,
+// and never calls the model.
+func TestChatStreamIs503WhenChatIsOff(t *testing.T) {
+	var calls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1) }))
+	t.Cleanup(model.Close)
+	h := newTestServer(t, model.URL, Options{HTTPAddr: loopbackAddr, ChatDisabled: true}).Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, chatRequestWith("application/json", `{"messages":[{"role":"user","content":"how do I lock a mutex"}]}`))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "/v1/search") || !strings.Contains(w.Body.String(), "/mcp/{project}") {
+		t.Errorf("status %d, body %q; want 503 that points to /v1/search and /mcp/{project}", w.Code, w.Body)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("the chat model got %d calls, want none", n)
+	}
+}
+
+var inputDisabled = regexp.MustCompile(`id="input"[^>]*\sdisabled`)
+
+func TestChatPageSaysChatIsOff(t *testing.T) {
+	for _, off := range []bool{true, false} {
+		h := newTestServer(t, "", Options{HTTPAddr: loopbackAddr, ChatDisabled: off}).Routes()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newRequest(http.MethodGet, "/chat", nil))
+		page := w.Body.String()
+		if got := strings.Contains(page, "Chat is off on this server"); got != off {
+			t.Errorf("chat off %v: notice shown = %v", off, got)
+		}
+		if got := inputDisabled.MatchString(page); got != off {
+			t.Errorf("chat off %v: input disabled = %v", off, got)
+		}
 	}
 }

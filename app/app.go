@@ -158,6 +158,7 @@ func Run(parent context.Context, cfg config.Config) error {
 		Keys:             keyStore,
 		Projects:         projectStore,
 		PublicRead:       cfg.PublicRead,
+		ChatDisabled:     !cfg.ChatEnabled(),
 		ChatTimeout:      cfg.ChatTimeout,
 		RateLimitPerMin:  cfg.RateLimitPerMin,
 		Logger:           logger,

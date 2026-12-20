@@ -596,3 +596,18 @@ func TestChatPageCanStillPost(t *testing.T) {
 		})
 	}
 }
+
+// With chat off, the one notice the page shows must still say that search
+// needs a key on a server that asks for one.
+func TestChatPageSaysKeyNeededWhenChatIsOff(t *testing.T) {
+	for _, publicRead := range []bool{false, true} {
+		s, _ := accessServer(t, publicAddr, publicRead, Options{ChatDisabled: true})
+		page := call(t, s.Routes(), newRequest(http.MethodGet, "/chat", nil), "").Body.String()
+		if !strings.Contains(page, "Chat is off on this server") {
+			t.Errorf("public_read=%v: no chat-off notice", publicRead)
+		}
+		if got := strings.Contains(page, "API key"); got == publicRead {
+			t.Errorf("public_read=%v: page mentions an API key = %v, want %v", publicRead, got, !publicRead)
+		}
+	}
+}

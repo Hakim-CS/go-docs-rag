@@ -4,7 +4,8 @@
 
 | Variable | Purpose |
 | --- | --- |
-| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | Chat endpoint. Ollama: `http://localhost:11434/v1`, key `ollama`. |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | Chat endpoint. Ollama: `http://localhost:11434/v1`, key `ollama`. `OPENAI_MODEL=none` turns chat off: `POST /api/chat/stream` answers 503, the chat page says so, and the terminal chat can't start (run with `-serve`). Search, MCP and push need only the embedding model. An empty value means the default model. |
+| `CHAT_MODEL` | Read by the compose file only, as the app's `OPENAI_MODEL` and the chat model to download (default `gemma3`, 3.4 GB). `CHAT_MODEL=none` gives a search-only server that downloads only `nomic-embed-text` (274 MB). A separate name, so an `OPENAI_MODEL` line in `.env` for `go run` doesn't change the container. |
 | `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL` | Embedding endpoint; defaults to the chat endpoint. |
 | `EMBEDDING_DIM` | Must match the embedding model (768 for `nomic-embed-text`). Fixed into the schema on first run; a later start with another value stops with an error that names both. |
 | `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_DOCUMENT_PREFIX` | Text prepended before embedding (default none; see the [prefix experiment](experiments.md#experiment-embedding-task-prefixes-no-significant-gain-not-shipped)). |
@@ -158,8 +159,8 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8080/v1/keys/2
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/chat` | Browser chat UI. |
-| `POST` | `/api/chat/stream` | `{"messages":[...]}` → SSE `delta` / `done` / `error` events. Only `user`/`assistant` roles are accepted. Requires `Content-Type: application/json` (415 otherwise) and a body of at most 1 MB (413). |
+| `GET` | `/chat` | Browser chat UI. Without a chat model it says chat is off and disables the input. |
+| `POST` | `/api/chat/stream` | `{"messages":[...]}` → SSE `delta` / `done` / `error` events. Only `user`/`assistant` roles are accepted. Requires `Content-Type: application/json` (415 otherwise) and a body of at most 1 MB (413). 503 when the server has no chat model (`OPENAI_MODEL=none`). |
 | `POST` | `/api/upload` | Queue a `.txt` / `.md` file for indexing. It is stored as source `upload/<timestamp>-<name>`, so it never replaces a corpus document. Answers `202 {"source", "job_id", "status": "queued", "status_url"}`; follow `status_url` until `status` is `indexed` (or `failed`). Text that is blank or not UTF-8 gets 400; no database, 503. |
 | `GET` | `/v1/search?q=...&project=...&k=...` | Search without the chat model: `{"project", "refused", "not_indexed", "hits": [{"score", "source", "module", "version", "package", "chunk_id", "text"}]}`, best hit first. `module`, `version` and `package` appear only on hits from a [pushed package](#pushing-package-docs). `q` is required, at most 2048 bytes after trimming, valid UTF-8. `k` is 1 to 20 (default 5). `project` is optional (without it, search covers every chunk); an invalid name is 400, an unknown one 404. `refused` is true when even the best hit is below `RETRIEVAL_MIN_SCORE`; then `hits` is `[]`. `project` and `not_indexed` appear only with a project: `not_indexed` counts its sources that are queued or failed, so the results may be incomplete. Same retriever as the chat, and no chat-model call. No database: 503. |
 | `POST` | `/mcp/{project}`, `/mcp` | The same search for AI coding tools, over [MCP](#mcp). |

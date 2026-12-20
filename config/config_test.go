@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -266,6 +267,37 @@ func TestValidateRejectsBadSeedProject(t *testing.T) {
 		c.SeedProject = name
 		if err := c.Validate(); err == nil {
 			t.Errorf("SEED_PROJECT %q accepted", name)
+		}
+	}
+}
+
+// "none" turns chat off; an empty variable still means the default model,
+// so a blank line in .env changes nothing.
+func TestChatEnabled(t *testing.T) {
+	for model, want := range map[string]bool{"": true, "gemma3": true, "none": false, "None": false} {
+		t.Setenv("OPENAI_MODEL", model)
+		if got := Load().ChatEnabled(); got != want {
+			t.Errorf("OPENAI_MODEL=%q: ChatEnabled() = %v, want %v", model, got, want)
+		}
+	}
+}
+
+// The terminal chat has nothing to answer with, and the error must say
+// what to run instead.
+func TestValidateRejectsTerminalChatWithoutModel(t *testing.T) {
+	base := Config{BaseURL: "http://localhost", Model: ChatOff, EmbeddingDim: 3, EmbeddingModel: "embed", SeedProject: "std",
+		HTTPAddr: ":8080", IngestDir: "in", ProcessedDir: "out", ChatTimeout: time.Minute, RateLimitPerMin: 30,
+		LogLevel: "info", DatabaseURL: "postgres://x", IndexWorkers: 1}
+	repl := base
+	repl.Mode = ModeREPL
+	if err := repl.Validate(); err == nil || !strings.Contains(err.Error(), "-serve") {
+		t.Errorf("repl without a chat model: err = %v, want one that names -serve", err)
+	}
+	for _, mode := range []string{ModeServe, ModeWorker} {
+		c := base
+		c.Mode = mode
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s without a chat model rejected: %v", mode, err)
 		}
 	}
 }

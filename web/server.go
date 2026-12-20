@@ -92,6 +92,9 @@ type Options struct {
 	// PublicRead opens the read routes to requests without a key on a
 	// non-loopback bind.
 	PublicRead bool
+	// ChatDisabled turns the chat route off (503) for a server without a
+	// chat model. Search, MCP and push don't need one.
+	ChatDisabled bool
 	// ChatTimeout bounds one chat request (retrieval and stream) and one
 	// search; 0 means no limit.
 	ChatTimeout time.Duration
@@ -123,6 +126,7 @@ type Server struct {
 	addr         string
 	loopback     bool // every route is open
 	publicRead   bool
+	chatOff      bool // no chat model: the chat route answers 503
 	keys         KeyStore
 	projects     ProjectStore
 	chatTimeout  time.Duration
@@ -166,6 +170,7 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 		addr:         opts.HTTPAddr,
 		loopback:     isLoopbackAddr(opts.HTTPAddr),
 		publicRead:   opts.PublicRead,
+		chatOff:      opts.ChatDisabled,
 		keys:         opts.Keys,
 		projects:     opts.Projects,
 		chatTimeout:  opts.ChatTimeout,
@@ -515,6 +520,10 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
+	if s.chatOff {
+		http.Error(w, "chat is off on this server (it has no chat model): search with GET /v1/search, or with /mcp/{project} in an AI coding tool", http.StatusServiceUnavailable)
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -630,6 +639,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 	if err := s.tpl.ExecuteTemplate(w, "chat.gohtml", map[string]any{
 		"Title":              s.title,
 		"KeyRequired":        !s.loopback && !s.publicRead, // the page can't send one
+		"ChatOff":            s.chatOff,
 		"UploadEnabled":      upload,
 		"ImageUploadEnabled": images,
 		"CaptionEnabled":     images && s.client.HasVision(),

@@ -120,6 +120,14 @@ func (c Config) SlogLevel() slog.Level {
 	return logLevels[strings.ToLower(c.LogLevel)]
 }
 
+// ChatOff as OPENAI_MODEL turns chat off: a server that only answers
+// searches needs no chat model, and none has to be downloaded.
+const ChatOff = "none"
+
+// ChatEnabled reports whether a chat model is configured. An empty
+// OPENAI_MODEL means the default model, not "off".
+func (c Config) ChatEnabled() bool { return !strings.EqualFold(c.Model, ChatOff) }
+
 // DefaultSeedProject holds the standard library docs in corpus/.
 const DefaultSeedProject = "std"
 
@@ -155,6 +163,8 @@ func (c Config) Validate() error {
 		return errors.New("INDEX_WORKERS must be 0 or more")
 	case c.Mode != ModeREPL && c.Mode != ModeServe && c.Mode != ModeWorker:
 		return errors.New(`RAG_MODE must be "repl", "serve" or "worker"`)
+	case c.Mode == ModeREPL && !c.ChatEnabled():
+		return errors.New("OPENAI_MODEL=none turns chat off, so the terminal chat can't run: start with -serve (or RAG_MODE=serve)")
 	case c.Mode == ModeWorker && c.DatabaseURL == "":
 		return errors.New("worker mode needs DATABASE_URL: the index queue is in the database")
 	case c.Mode == ModeWorker && c.IndexWorkers < 1:

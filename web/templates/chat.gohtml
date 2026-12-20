@@ -14,7 +14,9 @@
       <h1 class="text-lg font-semibold">{{.Title}}</h1>
     </header>
 
-    {{if .KeyRequired}}
+    {{if .ChatOff}}
+    <p id="chatOffNotice" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900 ring-1 ring-amber-200">Chat is off on this server: it has no chat model. Search with GET /v1/search, or with /mcp/{project} in an AI coding tool{{if .KeyRequired}}, with a read API key{{end}}.</p>
+    {{else if .KeyRequired}}
     <p id="keyNotice" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900 ring-1 ring-amber-200">This server needs an API key. With a read key, use GET /v1/search, or /mcp/{project} in an AI coding tool.</p>
     {{end}}
 
@@ -55,13 +57,13 @@
         id="input"
         autocomplete="off"
         placeholder="Ask a question…"
-        {{if .KeyRequired}}disabled{{else}}autofocus{{end}}
+        {{if or .KeyRequired .ChatOff}}disabled{{else}}autofocus{{end}}
         class="flex-1 rounded-full border border-slate-300 bg-white px-4 py-3 text-base shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500"
       >
       <button
         type="submit"
         id="send"
-        {{if .KeyRequired}}disabled{{end}}
+        {{if or .KeyRequired .ChatOff}}disabled{{end}}
         class="rounded-full bg-blue-600 px-5 py-3 font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-wait disabled:opacity-50"
       >Send</button>
     </form>

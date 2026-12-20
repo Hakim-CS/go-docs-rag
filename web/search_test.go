@@ -334,3 +334,18 @@ func TestSearchHitsCarryPackageFields(t *testing.T) {
 		t.Errorf("hit = %v, want the package's fields", hit)
 	}
 }
+
+// Search needs only the embedding model: turning chat off changes nothing
+// for /v1/search or MCP.
+func TestSearchWorksWhenChatIsOff(t *testing.T) {
+	h, calls := searchServer(t, &chunkStore{chunks: testChunks}, Options{ChatDisabled: true})
+	if _, hits := searchBody(t, search(h, url.Values{"q": {"lock"}, "project": {"std"}})); len(hits) == 0 {
+		t.Error("/v1/search found nothing")
+	}
+	if text, isError := callSearch(t, mcpConnect(t, h, "/mcp/std"), map[string]any{"query": "lock"}); isError || len(hitSources(text)) == 0 {
+		t.Errorf("MCP: error %v, text %q; want hits", isError, text)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("the chat model got %d calls, want none", n)
+	}
+}
