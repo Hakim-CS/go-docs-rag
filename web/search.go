@@ -49,17 +49,28 @@ type searchParams struct {
 	k              int
 }
 
+// checkQuery trims a search text and checks its limits. param is what the
+// client calls it, for the error.
+func checkQuery(param, value string) (string, error) {
+	q := strings.TrimSpace(value)
+	switch {
+	case q == "":
+		return "", fmt.Errorf("%s is required", param)
+	case len(q) > searchMaxQueryBytes:
+		return "", fmt.Errorf("%s is longer than %d bytes", param, searchMaxQueryBytes)
+	case !utf8.ValidString(q):
+		return "", fmt.Errorf("%s is not valid UTF-8", param)
+	}
+	return q, nil
+}
+
 // parseSearch validates the query string. Its errors are safe to show
 // the client: they name only the request's own parameters.
 func parseSearch(v url.Values) (searchParams, error) {
-	p := searchParams{query: strings.TrimSpace(v.Get("q")), k: searchDefaultK}
-	switch {
-	case p.query == "":
-		return p, errors.New("q is required")
-	case len(p.query) > searchMaxQueryBytes:
-		return p, fmt.Errorf("q is longer than %d bytes", searchMaxQueryBytes)
-	case !utf8.ValidString(p.query):
-		return p, errors.New("q is not valid UTF-8")
+	p := searchParams{k: searchDefaultK}
+	var err error
+	if p.query, err = checkQuery("q", v.Get("q")); err != nil {
+		return p, err
 	}
 	if v.Has("k") {
 		k, err := strconv.Atoi(v.Get("k"))
@@ -79,9 +90,7 @@ func parseSearch(v url.Values) (searchParams, error) {
 	return p, nil
 }
 
-// handleSearch answers GET /v1/search through the retriever the chat
-// uses. One user turn means the rewriter passes the question through, so
-// a search costs one embedding and one vector query, no chat-model call.
+// handleSearch answers GET /v1/search.
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if s.retriever == nil || s.projects == nil {
 		http.Error(w, "search is not configured (no database)", http.StatusServiceUnavailable)
@@ -92,7 +101,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	ctx := r.Context()
+	resp, err := s.search(r.Context(), p)
+	if errors.Is(err, projects.ErrNotFound) {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.serverError(w, r, err, "search failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// search runs one search through the retriever the chat uses, for the
+// REST route and the MCP tool alike. One user turn means the rewriter
+// passes the question through, so it costs one embedding and one vector
+// query, no chat-model call. An unknown project is projects.ErrNotFound.
+func (s *Server) search(ctx context.Context, p searchParams) (searchResponse, error) {
 	if s.chatTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.chatTimeout)
@@ -102,21 +127,15 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	resp := searchResponse{Project: p.project, Hits: []searchHit{}}
 	if p.project != "" {
 		c, err := s.projects.Counts(ctx, p.project)
-		if errors.Is(err, projects.ErrNotFound) {
-			http.Error(w, "project not found", http.StatusNotFound)
-			return
-		}
 		if err != nil {
-			s.serverError(w, r, err, "search failed")
-			return
+			return resp, err
 		}
 		resp.NotIndexed = &c.NotIndexed
 	}
 
 	results, err := s.retriever.WithScope(p.project, p.k).Search(ctx, []llm.Message{{Role: "user", Content: p.query}})
 	if err != nil {
-		s.serverError(w, r, err, "search failed")
-		return
+		return resp, err
 	}
 	for _, res := range results {
 		resp.Hits = append(resp.Hits, searchHit{
@@ -135,7 +154,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		slog.Bool("refused", resp.Refused),
 	)
 	s.logger.DebugContext(ctx, "search query", "query", p.query)
-	writeJSON(w, http.StatusOK, resp)
+	return resp, nil
 }
 
 // score32 returns the shortest decimal that reads back as the same

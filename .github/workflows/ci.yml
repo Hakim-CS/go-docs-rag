@@ -114,6 +114,19 @@ jobs:
           done
           echo "$body"
           grep '"not_indexed":0' <<<"$body" | grep '"source":"example.com/lib@replaced-' | grep -q 'func Numbers'
+      # What an AI coding tool does: one tools/call over MCP, as plain JSON.
+      - name: Search over MCP
+        run: |
+          url=http://127.0.0.1:8080/mcp/smoke
+          call='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_go_docs","arguments":{"query":"func Numbers","k":1}}}'
+          mcp=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$call")
+          code=$(curl -s -o /dev/null -w '%{http_code}' "${mcp[@]}" "$url")
+          echo "MCP without a key: $code"
+          test "$code" = 401
+          body=$(curl -sSf -H "Authorization: Bearer $GODOCS_KEY" "${mcp[@]}" "$url")
+          echo "$body"
+          grep -q 'example.com/lib@replaced-' <<<"$body"
+          grep -q 'func Numbers' <<<"$body"
       - name: Stop the server
         run: |
           docker stop app

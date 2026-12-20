@@ -38,8 +38,9 @@ services:
       timeout: 5s
       retries: 20
 
-  # One-shot: pulls the two models the app uses, skipping any already in
-  # the volume, so a restart downloads nothing.
+  # One-shot: pulls the models the app uses, skipping any already in the
+  # volume, so a restart downloads nothing. CHAT_MODEL=none skips the
+  # chat model (3.4 GB): search, MCP and push need only the embeddings.
   ollama-init:
     image: ollama/ollama:0.40.3
     depends_on:
@@ -49,7 +50,7 @@ services:
       OLLAMA_HOST: ollama:11434
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - for m in nomic-embed-text gemma3; do ollama show "$$m" >/dev/null 2>&1 || ollama pull "$$m" || exit 1; done
+      - for m in nomic-embed-text ${CHAT_MODEL:-gemma3}; do case "$$m" in [Nn][Oo][Nn][Ee]) continue;; esac; ollama show "$$m" >/dev/null 2>&1 || ollama pull "$$m" || exit 1; done
     restart: "no"
 
   # The web chat at http://localhost:8080/chat. Indexes corpus/ on first
@@ -66,15 +67,19 @@ services:
       DATABASE_URL: postgres://rag:${POSTGRES_PASSWORD}@postgres:5432/rag?sslmode=disable
       OPENAI_BASE_URL: http://ollama:11434/v1
       OPENAI_API_KEY: ollama
-      OPENAI_MODEL: gemma3
+      # Its own variable, so an OPENAI_MODEL line in .env (meant for
+      # `go run`) doesn't change the container. "none" turns chat off.
+      OPENAI_MODEL: ${CHAT_MODEL:-gemma3}
       EMBEDDING_MODEL: nomic-embed-text
       EMBEDDING_DIM: "768"
       SEED_DIR: /app/corpus
       # The container listens on 0.0.0.0, so every API route needs a key
       # (rag admin create-key). PUBLIC_READ opens the read routes (chat,
-      # source status) without one: fine here, because the port below is
-      # published on 127.0.0.1 only. Turn it off for a team server.
-      PUBLIC_READ: "true"
+      # search, source status) without one: fine for the standard library
+      # docs, with the port below published on 127.0.0.1 only. Set it to
+      # false in .env for a team server, and before pushing private docs
+      # (docs/reference.md#access-rules).
+      PUBLIC_READ: "${PUBLIC_READ:-true}"
       # Prometheus metrics, reachable only inside the compose network (no
       # ports: entry), for a scraper running next to the app.
       METRICS_ADDR: 0.0.0.0:9090

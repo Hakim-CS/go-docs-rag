@@ -106,9 +106,13 @@ func Run(parent context.Context, cfg config.Config) error {
 		queue := jobs.NewQueue(pool, embedder.Scheme())
 		sources = queue
 		var jobMetrics *ingest.WorkerMetrics
+		var searchMetrics *rag.Metrics
 		if reg != nil {
 			reg.MustRegister(db.NewPoolCollector(pool), jobs.NewCollector(pool))
 			if jobMetrics, err = ingest.NewWorkerMetrics(reg); err != nil {
+				return err
+			}
+			if searchMetrics, err = rag.NewMetrics(reg); err != nil {
 				return err
 			}
 		}
@@ -145,6 +149,7 @@ func Run(parent context.Context, cfg config.Config) error {
 		retriever = rag.New(embedder, store, rag.Options{
 			MinScore: cfg.MinScore,
 			Rewriter: rag.NewRewriter(client),
+			Metrics:  searchMetrics,
 		})
 	}
 
@@ -158,6 +163,7 @@ func Run(parent context.Context, cfg config.Config) error {
 		Keys:             keyStore,
 		Projects:         projectStore,
 		PublicRead:       cfg.PublicRead,
+		ChatDisabled:     !cfg.ChatEnabled(),
 		ChatTimeout:      cfg.ChatTimeout,
 		RateLimitPerMin:  cfg.RateLimitPerMin,
 		Logger:           logger,

@@ -87,17 +87,20 @@ type Options struct {
 	// the key admin routes; nil (no database) ignores the header.
 	Keys KeyStore
 	// Projects backs the /v1/projects routes and the project check of
-	// /v1/search; nil (no database) answers 503.
+	// /v1/search and /mcp; nil (no database) answers 503.
 	Projects ProjectStore
 	// PublicRead opens the read routes to requests without a key on a
 	// non-loopback bind.
 	PublicRead bool
-	// ChatTimeout bounds one chat request (retrieval and stream); 0 means
-	// no limit.
+	// ChatDisabled turns the chat route off (503) for a server without a
+	// chat model. Search, MCP and push don't need one.
+	ChatDisabled bool
+	// ChatTimeout bounds one chat request (retrieval and stream) and one
+	// search; 0 means no limit.
 	ChatTimeout time.Duration
-	// RateLimitPerMin is the request budget per minute over every /api and
-	// /v1 route together, per key (per client IP without one); 0 disables
-	// the limit.
+	// RateLimitPerMin is the request budget per minute over every /api,
+	// /v1 and /mcp route together, per key (per client IP without one);
+	// 0 disables the limit.
 	RateLimitPerMin int
 	// Logger receives the access lines and handler errors, each tagged
 	// with its request ID; nil discards them.
@@ -123,6 +126,7 @@ type Server struct {
 	addr         string
 	loopback     bool // every route is open
 	publicRead   bool
+	chatOff      bool // no chat model: the chat route answers 503
 	keys         KeyStore
 	projects     ProjectStore
 	chatTimeout  time.Duration
@@ -166,6 +170,7 @@ func New(client *llm.Client, embedder llm.Embedder, retriever *rag.Retriever, op
 		addr:         opts.HTTPAddr,
 		loopback:     isLoopbackAddr(opts.HTTPAddr),
 		publicRead:   opts.PublicRead,
+		chatOff:      opts.ChatDisabled,
 		keys:         opts.Keys,
 		projects:     opts.Projects,
 		chatTimeout:  opts.ChatTimeout,
@@ -183,9 +188,9 @@ func (s *Server) Routes() http.Handler {
 	r.Get("/chat", s.handleChatPage)
 
 	// Every other route has a scope (see require). authenticate runs
-	// first, so the limiter can count per key.
+	// before the limiter, so the limiter can count per key.
 	r.Group(func(r chi.Router) {
-		r.Use(s.authenticate)
+		r.Use(s.refuseOtherSites, s.authenticate)
 		read, write, admin := s.require(keys.Read), s.require(keys.Write), s.require(keys.Admin)
 
 		// The API: one request budget over all of it.
@@ -196,6 +201,9 @@ func (s *Server) Routes() http.Handler {
 			r.With(read, s.injectionDefense).Post("/api/chat/stream", s.handleChatStream)
 			r.With(read).Get("/v1/sources/*", s.handleSourceStatus)
 			r.With(read).Get("/v1/search", s.handleSearch)
+			mcp := s.mcpHandler()
+			r.With(read).Handle("/mcp", mcp)
+			r.With(read).Handle("/mcp/{project}", mcp)
 
 			r.With(write, s.injectionDefense).Post("/api/upload", s.handleUpload)
 			if s.imagesDir != "" {
@@ -512,6 +520,10 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
+	if s.chatOff {
+		http.Error(w, "chat is off on this server (it has no chat model): search with GET /v1/search, or with /mcp/{project} in an AI coding tool", http.StatusServiceUnavailable)
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -627,6 +639,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 	if err := s.tpl.ExecuteTemplate(w, "chat.gohtml", map[string]any{
 		"Title":              s.title,
 		"KeyRequired":        !s.loopback && !s.publicRead, // the page can't send one
+		"ChatOff":            s.chatOff,
 		"UploadEnabled":      upload,
 		"ImageUploadEnabled": images,
 		"CaptionEnabled":     images && s.client.HasVision(),

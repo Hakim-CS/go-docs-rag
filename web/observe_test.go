@@ -70,7 +70,7 @@ func TestRequestIDIsGeneratedAndEchoed(t *testing.T) {
 	seen := map[string]bool{}
 	for range 2 {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		h.ServeHTTP(w, newRequest(http.MethodGet, "/healthz", nil))
 		id := w.Header().Get("X-Request-Id")
 		if !generatedID.MatchString(id) {
 			t.Fatalf("X-Request-Id = %q, want 32 hex characters", id)
@@ -101,7 +101,7 @@ func TestRequestIDFromClientIsKeptOnlyWhenSafe(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			r := newRequest(http.MethodGet, "/healthz", nil)
 			r.Header.Set("X-Request-Id", c.id)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
@@ -122,7 +122,7 @@ func TestRequestIDFromClientIsKeptOnlyWhenSafe(t *testing.T) {
 func TestAccessLogHasRouteStatusAndNoQuery(t *testing.T) {
 	logger, buf := captureLogs(slog.LevelDebug)
 	h := newTestServer(t, "", Options{Logger: logger}).Routes()
-	r := httptest.NewRequest(http.MethodGet, "/chat?q=secret-name", nil)
+	r := newRequest(http.MethodGet, "/chat?q=secret-name", nil)
 	r.Header.Set("Authorization", "Bearer secret-key")
 	r.RemoteAddr = "192.0.2.7:4321"
 	w := httptest.NewRecorder()
@@ -159,7 +159,7 @@ func TestAccessLogHasRouteStatusAndNoQuery(t *testing.T) {
 func TestAccessLogNamesUnmatchedRoutes(t *testing.T) {
 	logger, buf := captureLogs(slog.LevelDebug)
 	h := newTestServer(t, "", Options{Logger: logger}).Routes()
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/wp-login.php", nil))
+	h.ServeHTTP(httptest.NewRecorder(), newRequest(http.MethodGet, "/wp-login.php", nil))
 	lines := withMsg(records(t, buf), "http request")
 	if len(lines) != 1 || lines[0]["route"] != "unmatched" || lines[0]["status"] != float64(404) {
 		t.Fatalf("access lines = %v, want one with route unmatched and status 404", lines)
@@ -173,7 +173,7 @@ func TestHealthProbesLogAtDebug(t *testing.T) {
 		logger, buf := captureLogs(level)
 		h := newTestServer(t, "", Options{Logger: logger, Store: newMemStore()}).Routes()
 		for _, path := range []string{"/healthz", "/readyz"} {
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+			h.ServeHTTP(httptest.NewRecorder(), newRequest(http.MethodGet, path, nil))
 		}
 		return records(t, buf)
 	}
@@ -195,7 +195,7 @@ func TestErrorLogsCarryRequestID(t *testing.T) {
 	store.pingErr = errors.New("connection refused")
 	w := httptest.NewRecorder()
 	newTestServer(t, "", Options{Logger: logger, Store: store}).Routes().
-		ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		ServeHTTP(w, newRequest(http.MethodGet, "/readyz", nil))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", w.Code)
 	}
@@ -241,7 +241,7 @@ func TestPanicIsLoggedAsOneJSONRecord(t *testing.T) {
 	h := newTestServer(t, "", Options{Logger: logger}).
 		observe(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") }))
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/x", nil))
+	h.ServeHTTP(w, newRequest(http.MethodGet, "/x", nil))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", w.Code)
 	}

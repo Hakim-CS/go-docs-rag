@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,7 +146,7 @@ func newTestServer(t *testing.T, llmURL string, opts Options) *Server {
 }
 
 func chatRequestWith(contentType, body string) *http.Request {
-	r := httptest.NewRequest(http.MethodPost, "/api/chat/stream", strings.NewReader(body))
+	r := newRequest(http.MethodPost, "/api/chat/stream", strings.NewReader(body))
 	if contentType != "" {
 		r.Header.Set("Content-Type", contentType)
 	}
@@ -163,7 +165,7 @@ func multipartUpload(t *testing.T, path, field, name, content string) *http.Requ
 	if err := mw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodPost, path, &buf)
+	r := newRequest(http.MethodPost, path, &buf)
 	r.Header.Set("Content-Type", mw.FormDataContentType())
 	return r
 }
@@ -247,7 +249,7 @@ func TestInjectionDefenseRejectsUnreadableBodies(t *testing.T) {
 			called := false
 			h := newTestServer(t, "", Options{}).injectionDefense(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest(http.MethodPost, "/api/upload", strings.NewReader(c.body))
+			r := newRequest(http.MethodPost, "/api/upload", strings.NewReader(c.body))
 			if c.contentType != "" {
 				r.Header.Set("Content-Type", c.contentType)
 			}
@@ -386,7 +388,7 @@ func TestUploadWithoutDatabaseIs503(t *testing.T) {
 func getStatus(t *testing.T, s *Server, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	w := httptest.NewRecorder()
-	s.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+	s.Routes().ServeHTTP(w, newRequest(http.MethodGet, path, nil))
 	return w
 }
 
@@ -514,7 +516,7 @@ func TestRateLimitPerClientIP(t *testing.T) {
 	if got := send("/api/upload", "192.0.2.1"); got != http.StatusTooManyRequests {
 		t.Fatalf("upload after the limit: status = %d, want 429", got)
 	}
-	status := httptest.NewRequest(http.MethodGet, "/v1/sources/a.txt", nil)
+	status := newRequest(http.MethodGet, "/v1/sources/a.txt", nil)
 	status.RemoteAddr = "192.0.2.1:1234"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, status)
@@ -530,7 +532,7 @@ func TestReadyzPingsTheStore(t *testing.T) {
 	t.Run("store up", func(t *testing.T) {
 		store := newMemStore()
 		w := httptest.NewRecorder()
-		newTestServer(t, "", Options{Store: store}).Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		newTestServer(t, "", Options{Store: store}).Routes().ServeHTTP(w, newRequest(http.MethodGet, "/readyz", nil))
 		if w.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", w.Code)
 		}
@@ -543,14 +545,14 @@ func TestReadyzPingsTheStore(t *testing.T) {
 		store := newMemStore()
 		store.pingErr = errors.New("connection refused")
 		w := httptest.NewRecorder()
-		newTestServer(t, "", Options{Store: store}).Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		newTestServer(t, "", Options{Store: store}).Routes().ServeHTTP(w, newRequest(http.MethodGet, "/readyz", nil))
 		if w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "refused") {
 			t.Fatalf("status = %d, body = %q; want a generic 503", w.Code, w.Body)
 		}
 	})
 	t.Run("no store", func(t *testing.T) {
 		w := httptest.NewRecorder()
-		newTestServer(t, "", Options{}).Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		newTestServer(t, "", Options{}).Routes().ServeHTTP(w, newRequest(http.MethodGet, "/readyz", nil))
 		if w.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d, want 503", w.Code)
 		}
@@ -560,7 +562,7 @@ func TestReadyzPingsTheStore(t *testing.T) {
 func TestImagesDirectoryListingDisabled(t *testing.T) {
 	h := noDirListing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	h.ServeHTTP(w, newRequest(http.MethodGet, "/", nil))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", w.Code)
 	}
@@ -590,7 +592,7 @@ func TestChatPageShowsOnlyWorkingUploadControls(t *testing.T) {
 			}
 			s := newTestServer(t, "", c.opts)
 			rec := httptest.NewRecorder()
-			s.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/chat", nil))
+			s.Routes().ServeHTTP(rec, newRequest(http.MethodGet, "/chat", nil))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("GET /chat = %d", rec.Code)
 			}
@@ -601,5 +603,40 @@ func TestChatPageShowsOnlyWorkingUploadControls(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A server without a chat model sends chat clients to what still works,
+// and never calls the model.
+func TestChatStreamIs503WhenChatIsOff(t *testing.T) {
+	var calls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1) }))
+	t.Cleanup(model.Close)
+	h := newTestServer(t, model.URL, Options{HTTPAddr: loopbackAddr, ChatDisabled: true}).Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, chatRequestWith("application/json", `{"messages":[{"role":"user","content":"how do I lock a mutex"}]}`))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "/v1/search") || !strings.Contains(w.Body.String(), "/mcp/{project}") {
+		t.Errorf("status %d, body %q; want 503 that points to /v1/search and /mcp/{project}", w.Code, w.Body)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("the chat model got %d calls, want none", n)
+	}
+}
+
+var inputDisabled = regexp.MustCompile(`id="input"[^>]*\sdisabled`)
+
+func TestChatPageSaysChatIsOff(t *testing.T) {
+	for _, off := range []bool{true, false} {
+		h := newTestServer(t, "", Options{HTTPAddr: loopbackAddr, ChatDisabled: off}).Routes()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newRequest(http.MethodGet, "/chat", nil))
+		page := w.Body.String()
+		if got := strings.Contains(page, "Chat is off on this server"); got != off {
+			t.Errorf("chat off %v: notice shown = %v", off, got)
+		}
+		if got := inputDisabled.MatchString(page); got != off {
+			t.Errorf("chat off %v: input disabled = %v", off, got)
+		}
 	}
 }
